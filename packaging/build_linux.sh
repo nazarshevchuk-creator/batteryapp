@@ -40,7 +40,7 @@ Section: utils
 Priority: optional
 Architecture: $ARCH
 Maintainer: mazik23 <nazarshevchuk-creator@users.noreply.github.com>
-Depends: libnotify-bin
+Depends: libnotify-bin, libegl1, libxkbcommon-x11-0, libdbus-1-3, libfontconfig1, libxcb-cursor0, libxcb-icccm4, libxcb-keysyms1, libxcb-shape0
 Recommends: upower, bluez
 Description: Заряд беспроводных мышей и клавиатур
  Volt показывает заряд беспроводной периферии и присылает

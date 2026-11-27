@@ -2,10 +2,41 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import unittest
+from unittest import mock
 
 from batteryapp import core, windows
+
+
+class _FakeDevice:
+    def __init__(self, reply: list[int]):
+        self.reply = reply
+        self.sent = b""
+        self.closed = False
+
+    def open_path(self, _path) -> None:
+        pass
+
+    def send_feature_report(self, data) -> None:
+        self.sent = bytes(data)
+
+    def get_feature_report(self, _report_id, _size) -> list[int]:
+        return list(self.reply)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _FakeHidModule:
+    def __init__(self, reply: list[int]):
+        self.reply = reply
+        self.last_device: _FakeDevice | None = None
+
+    def device(self) -> _FakeDevice:
+        self.last_device = _FakeDevice(self.reply)
+        return self.last_device
 
 
 class DeviceKeyTests(unittest.TestCase):
@@ -26,6 +57,70 @@ class DeviceKeyTests(unittest.TestCase):
         self.assertNotEqual(a, b)
 
 
+class MouseProtocolTests(unittest.TestCase):
+    def _reader(self):
+        with mock.patch.object(windows, "load_last_known", return_value={}), \
+             mock.patch.object(windows, "save_last_known"):
+            reader = windows.WindowsMouseReader()
+        return reader
+
+    def test_two_identical_frames_confirm_level(self):
+        reader = self._reader()
+        with mock.patch.object(windows, "save_last_known"):
+            frame = bytes([0x03, 0x55, 0x40, 0x01, 0x64])
+            reader._handle(frame)
+            self.assertIsNone(reader.snapshot()["level"])
+            reader._handle(frame)
+        snap = reader.snapshot()
+        self.assertEqual(snap["level"], 100)
+        self.assertTrue(snap["online"])
+        self.assertFalse(snap["charging"])
+        self.assertEqual(snap["model"], "Attack Shark X11")
+
+    def test_charging_frame(self):
+        reader = self._reader()
+        reader._handle(bytes([0x03, 0x55, 0x40, 0x02, 0x64]))
+        snap = reader.snapshot()
+        self.assertTrue(snap["charging"])
+        self.assertTrue(snap["online"])
+
+
+class KeyboardProtocolTests(unittest.TestCase):
+    def _query(self, reply: list[int]):
+        fake = _FakeHidModule(reply)
+        info = {
+            "path": b"fake",
+            "vendor_id": 0x3151,
+            "product_id": 0x4011,
+            "product_string": "2.4G Wireless Keyboard",
+        }
+        with mock.patch.object(windows, "hid", fake):
+            reading = windows.WindowsKeyboardReader()._query(info)
+        self.assertEqual(fake.last_device.sent[1], 0xF7)
+        return reading
+
+    def test_online_level(self):
+        reply = [0, 0, 80, 0, 0] + [0] * 60
+        reading = self._query(reply)
+        self.assertEqual(reading.level, 80)
+        self.assertTrue(reading.online)
+        self.assertEqual(reading.status, "")
+
+    def test_wired_identify_reply_has_no_level(self):
+        reply = [0, 0x8F] + [0] * 63
+        reading = self._query(reply)
+        self.assertIsNone(reading.level)
+        self.assertTrue(reading.online)
+        self.assertIn("не отдаёт заряд", reading.status)
+
+    def test_pending_level(self):
+        reply = [0, 0, 0, 0, 0] + [0] * 60
+        reading = self._query(reply)
+        self.assertIsNone(reading.level)
+        self.assertTrue(reading.online)
+        self.assertEqual(reading.status, "уровень ещё не получен")
+
+
 class BluetoothSourceTests(unittest.TestCase):
     def test_poll_is_noop_outside_windows(self):
         source = windows.WindowsBluetoothSource()
@@ -33,6 +128,30 @@ class BluetoothSourceTests(unittest.TestCase):
             self.assertIsInstance(source.poll(), list)
         else:
             self.assertEqual(source.poll(), [])
+
+    def test_parses_pnp_battery_and_filters_audio(self):
+        payload = [
+            {
+                "name": "MX Master 3",
+                "instance": "BTHENUM\\DEV_1234",
+                "class": "Mouse",
+                "battery": 77,
+            },
+            {
+                "name": "G435 Wireless Gaming Headset",
+                "instance": "BTHENUM\\DEV_5678",
+                "class": "AudioEndpoint",
+                "battery": 55,
+            },
+        ]
+        completed = mock.Mock(stdout=json.dumps(payload), returncode=0)
+        with mock.patch.object(windows.sys, "platform", "win32"), \
+             mock.patch.object(windows.subprocess, "run", return_value=completed):
+            states = windows.WindowsBluetoothSource().poll()
+        self.assertEqual(len(states), 1)
+        self.assertEqual(states[0]["kind"], "mouse")
+        self.assertEqual(states[0]["level"], 77)
+        self.assertEqual(states[0]["model"], "MX Master 3")
 
     def test_hid_source_is_noop_without_hidapi(self):
         source = windows.WindowsHidBatterySource()

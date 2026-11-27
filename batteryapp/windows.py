@@ -55,6 +55,7 @@ Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -like 'BTHENUM*' } | F
         $items += [pscustomobject]@{
             name = $_.FriendlyName
             instance = $_.InstanceId
+            class = $_.Class
             battery = [int]$prop.Data
         }
     }
@@ -457,12 +458,13 @@ class WindowsBluetoothSource:
             level = item.get("battery")
             name = item.get("name") or ""
             instance = item.get("instance") or ""
+            device_class = item.get("class") or ""
             if not isinstance(level, int) or not 0 <= level <= 100:
                 continue
-            kind = classify_kind(name, instance)
+            kind = classify_kind(name, device_class, instance)
             if kind not in ("mouse", "keyboard"):
                 continue
-            if is_audio(name):
+            if is_audio(name, device_class):
                 continue
             result.append(
                 make_state(
