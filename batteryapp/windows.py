@@ -36,7 +36,11 @@ from .core import (
     parse_mouse_frame,
     save_last_known,
 )
+from .logging_util import log
 from .sources import classify_kind, is_audio, make_state, merge_states
+
+if sys.platform == "win32" and hid is None:
+    log("windows: модуль hid не импортирован — HID-устройства недоступны")
 
 MOUSE_VID = 0x1D57
 MOUSE_PID = 0xFA60
@@ -122,9 +126,13 @@ class WindowsMouseReader:
 
     def _set(self, **kwargs) -> None:
         with self._lock:
+            old_status = self._state.status
             for key, value in kwargs.items():
                 setattr(self._state, key, value)
             self._state.updated = time.time()
+            new_status = self._state.status
+        if new_status != old_status:
+            log(f"win-mouse: {new_status or 'в сети'}")
 
     def _candidates(self) -> list[dict]:
         if hid is None:
@@ -294,9 +302,13 @@ class WindowsKeyboardReader:
 
     def _set(self, **kwargs) -> None:
         with self._lock:
+            old_status = self._state.status
             for key, value in kwargs.items():
                 setattr(self._state, key, value)
             self._state.updated = time.time()
+            new_status = self._state.status
+        if new_status != old_status:
+            log(f"win-keyboard: {new_status or 'в сети'}")
 
     def _devices(self) -> list[dict]:
         if hid is None:
@@ -312,12 +324,15 @@ class WindowsKeyboardReader:
         ]
         if preferred:
             return preferred
-        # Если дескриптор не отдал usage, разрешаем только явные клавиатуры,
-        # чтобы не отправлять vendor-запрос в наушники или другое устройство.
+        # Windows не всегда отдаёт usage из дескриптора. Тогда, как и на
+        # Linux, пробуем все интерфейсы этого VID, кроме аудио: запрос 0xF7
+        # только читает статус и ничего не меняет.
         return [
             d for d in devices
-            if "keyboard" in str(d.get("product_string") or "").lower()
-            and not is_audio(str(d.get("product_string") or ""))
+            if not is_audio(
+                str(d.get("product_string") or ""),
+                str(d.get("manufacturer_string") or ""),
+            )
         ]
 
     def _run(self) -> None:
@@ -435,18 +450,27 @@ class WindowsBluetoothSource:
                 ],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=15,
                 creationflags=_no_window_flag(),
                 check=False,
             )
-        except (OSError, subprocess.SubprocessError):
+        except (OSError, subprocess.SubprocessError) as exc:
+            log(f"win-bluetooth: powershell не запустился: {exc}")
             return []
         raw = completed.stdout.strip()
         if not raw:
+            if completed.returncode != 0:
+                log(
+                    "win-bluetooth: powershell вернул "
+                    f"{completed.returncode}: {(completed.stderr or '')[:300]}"
+                )
             return []
         try:
             data = json.loads(raw)
-        except ValueError:
+        except ValueError as exc:
+            log(f"win-bluetooth: не разобрал JSON ({exc}): {raw[:300]}")
             return []
         if isinstance(data, dict):
             data = [data]
@@ -586,8 +610,10 @@ class WindowsMonitor:
         self._scan_stop = threading.Event()
         self._scan_thread: threading.Thread | None = None
         self._last_known = load_last_known()
+        self._logged_external: set[str] = set()
 
     def start(self) -> None:
+        log(f"win-monitor: старт, hid={'ok' if hid is not None else 'нет'}")
         self.mouse.start()
         self.keyboard.start()
         if self._scan_thread and self._scan_thread.is_alive():
@@ -612,8 +638,7 @@ class WindowsMonitor:
             try:
                 self.scan_sources()
             except Exception as exc:  # noqa: BLE001
-                if self.mouse.debug:
-                    print(f"[win-sources] ошибка: {exc}", flush=True)
+                log(f"win-sources: ошибка сканирования: {exc}")
             self._scan_stop.wait(self.EXTERNAL_SCAN_INTERVAL)
 
     def scan_sources(self) -> None:
@@ -625,10 +650,21 @@ class WindowsMonitor:
         for source in self.sources:
             try:
                 states.extend(source.poll())
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
+                log(f"win-sources: {source.name}: {exc}")
                 continue
 
         found = merge_states(states)
+        new_keys = set(found) - self._logged_external
+        if new_keys:
+            log(
+                "win-sources: найдено "
+                + ", ".join(
+                    f"{found[k].get('model') or k}={found[k].get('level')}%"
+                    for k in sorted(new_keys)
+                )
+            )
+        self._logged_external = set(found)
         now = time.time()
         for key, state in found.items():
             level = state.get("level")

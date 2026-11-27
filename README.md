@@ -18,7 +18,7 @@ Volt показывает заряд беспроводной мыши и кла
 
 **Linux.** Два варианта:
 
-- `volt_0.3.0_amd64.deb` — `sudo apt install ./volt_0.3.0_amd64.deb`;
+- `volt_0.3.1_amd64.deb` — `sudo apt install ./volt_0.3.1_amd64.deb`;
 - `Volt-linux-x86_64.tar.gz` — распаковать и запустить `./Volt`.
 
 В tar.gz-сборке udev-правило нужно поставить отдельно, иначе мышь Attack Shark
@@ -122,7 +122,7 @@ python -m pip install PySide6 pyinstaller
 pyinstaller --noconfirm --clean packaging/volt.spec
 ```
 
-На Linux получится `dist/Volt`, потом `sh packaging/build_linux.sh 0.3.0 amd64`
+На Linux получится `dist/Volt`, потом `sh packaging/build_linux.sh 0.3.1 amd64`
 соберёт `.deb` и `.tar.gz`. На Windows получится `dist/Volt.exe`.
 
 GitHub Actions запускает тесты, собирает Linux и Windows, а по тегу `v*`
@@ -156,8 +156,10 @@ python -m unittest discover -s tests -v
 - Проводная клавиатура заряд не отдаёт. Если у неё есть донгл, заряд читается
   с донгла.
 - Windows-версия проверена меньше, чем Linux. Если устройство не появилось,
-  запусти из исходников `python -m batteryapp --once --json` и посмотри, что
-  в выводе.
+  открой меню «⋮ → Диагностика» или запусти `Volt.exe --diagnose`. Рядом с
+  настройками появится `diagnose.txt` — пришли его, по нему видно, какие HID
+  и Bluetooth-устройства видит Windows. Журнал приложения лежит там же,
+  в `volt.log`.
 - В Linux для трея нужен StatusNotifierItem. В niri, KDE и GNOME с расширением
   он есть. Без трея окно после закрытия прячется, вернуть его можно повторным
   запуском.

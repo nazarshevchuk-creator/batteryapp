@@ -4,9 +4,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 import time
 
 from .core import create_monitor
+
+
+def _out(text: str) -> None:
+    """В windowed-сборке Windows sys.stdout равен None."""
+    if sys.stdout is not None:
+        print(text)
 
 
 def _human(snap: dict) -> str:
@@ -38,11 +45,32 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--debug", action="store_true", help="печатать HID-кадры")
     parser.add_argument("--no-notify", action="store_true", help="не отправлять уведомления")
     parser.add_argument(
+        "--diagnose",
+        action="store_true",
+        help="собрать диагностику в файл и выйти",
+    )
+    parser.add_argument(
         "--hidden",
         action="store_true",
         help="запустить в фоне без окна (для автозапуска)",
     )
     args = parser.parse_args(argv)
+
+    if args.diagnose:
+        from .diagnostics import collect, notify_user
+
+        monitor = create_monitor(debug=args.debug, notify=False, history=False)
+        monitor.start()
+        time.sleep(3)
+        try:
+            monitor.scan_sources()
+        except Exception:  # noqa: BLE001 — диагностика не должна падать
+            pass
+        time.sleep(1)
+        _out(collect(monitor))
+        monitor.stop()
+        notify_user()
+        return 0
 
     if args.once:
         monitor = create_monitor(debug=args.debug, notify=False, history=False)
@@ -76,9 +104,9 @@ def main(argv: list[str] | None = None) -> int:
         monitor.stop()
 
         if args.json:
-            print(json.dumps(snap, ensure_ascii=False, indent=2))
+            _out(json.dumps(snap, ensure_ascii=False, indent=2))
         else:
-            print(_human(snap))
+            _out(_human(snap))
         return 0
 
     from .ui_qt import run

@@ -39,6 +39,7 @@ from PySide6.QtWidgets import (
     QLayout,
     QMainWindow,
     QMenu,
+    QMessageBox,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -49,8 +50,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import __version__, autostart
+from . import __version__, autostart, paths
 from .core import create_monitor
+from .logging_util import log
 from .resources import icon_path
 
 APP_ID = "ru.mazik23.volt"
@@ -1016,6 +1018,7 @@ class MainWindow(QMainWindow):
         self.autostart_action.toggled.connect(self._toggle_autostart)
         self.menu.addAction("Обновить", self.refresh_now)
         self.menu.addAction(self.autostart_action)
+        self.menu.addAction("Диагностика", self.show_diagnostics)
         self.menu.addSeparator()
         self.menu.addAction("Выход", self.quit_app)
 
@@ -1135,6 +1138,16 @@ class MainWindow(QMainWindow):
             target=self.monitor.scan_sources, daemon=True
         ).start()
         self._tick()
+
+    def show_diagnostics(self) -> None:
+        from .diagnostics import collect
+
+        text = collect(self.monitor)
+        QMessageBox.information(
+            self,
+            "Диагностика",
+            f"Файл сохранён:\n{paths.DIAGNOSE_PATH}\n\n{text[:1200]}",
+        )
 
     def _tick(self) -> None:
         snap = self.monitor.snapshot()
@@ -1267,6 +1280,16 @@ def run(notify: bool = True, debug: bool = False, startup_hidden: bool = False) 
     # Мы всё равно включаем Fusion, а чужой QT_STYLE_OVERRIDE вызывает
     # предупреждение Qt при старте.
     os.environ.pop("QT_STYLE_OVERRIDE", None)
+    log(
+        f"ui: старт platform={sys.platform} "
+        f"frozen={getattr(sys, 'frozen', False)} version={__version__}"
+    )
+
+    def _log_exception(exc_type, exc, tb):
+        log(f"ui: необработанная ошибка: {exc_type.__name__}: {exc}")
+        sys.__excepthook__(exc_type, exc, tb)
+
+    sys.excepthook = _log_exception
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setApplicationDisplayName(APP_NAME)
