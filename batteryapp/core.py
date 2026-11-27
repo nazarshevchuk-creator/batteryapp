@@ -42,6 +42,7 @@ from .sources import (
     UPowerSource,
     merge_states,
 )
+from .vendor_hid import VendorHidSource
 
 
 # ---------------------------------------------------------------------------
@@ -837,7 +838,12 @@ class Monitor:
         self.keyboard = KeyboardReader(debug=debug)
         self.notifier = Notifier() if notify else None
         self.history = HistoryStore() if history else None
-        self.sources = [SysfsSource(), BluezSource(), UPowerSource()]
+        self.sources = [
+            SysfsSource(),
+            BluezSource(),
+            UPowerSource(),
+            VendorHidSource(debug=debug),
+        ]
         self._external: dict[str, dict] = {}
         self._external_seen: dict[str, float] = {}
         self._external_lock = threading.Lock()

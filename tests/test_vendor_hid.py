@@ -1,0 +1,375 @@
+"""Тесты vendor-протоколов MCHOSE и AJAZZ (без реального железа)."""
+
+from __future__ import annotations
+
+import unittest
+from unittest import mock
+
+from batteryapp import vendor_hid
+
+
+def _native11_frame(level: int, charge: int = 0, flags: int = 0x01) -> bytes:
+    payload = bytes(
+        [
+            0x06,
+            0x37,
+            0x38,
+            0x18,
+            0x10,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            flags,
+            level,
+            charge,
+            0x00,
+        ]
+    )
+    return b"\x11" + bytes(byte ^ 0xFF for byte in payload)
+
+
+class MchoseParserTests(unittest.TestCase):
+    def test_native11(self):
+        reading = vendor_hid.parse_mchose_native11(_native11_frame(85, 0))
+        self.assertIsNotNone(reading)
+        self.assertEqual(reading.level, 85)
+        self.assertFalse(reading.charging)
+
+    def test_native11_charging(self):
+        reading = vendor_hid.parse_mchose_native11(_native11_frame(42, 1))
+        self.assertEqual(reading.level, 42)
+        self.assertTrue(reading.charging)
+
+    def test_native11_rejects_sleeping_mouse(self):
+        self.assertIsNone(vendor_hid.parse_mchose_native11(_native11_frame(85, 0, 0x06)))
+
+    def test_native11_rejects_wrong_command(self):
+        frame = bytearray(_native11_frame(85))
+        frame[1] ^= 0xFF  # ломаем command 0x06
+        self.assertIsNone(vendor_hid.parse_mchose_native11(bytes(frame)))
+
+    def test_hub13_g87_keyboard(self):
+        frame = bytes([0x13, 0x4A, 0x01, 0x00, 0x02, 0x34, 0x01])
+        reading = vendor_hid.parse_mchose_hub(frame, 0x13)
+        self.assertIsNotNone(reading)
+        self.assertEqual(reading.level, 52)
+        self.assertTrue(reading.charging)
+
+    def test_hub13_charging(self):
+        frame = bytes([0x13, 0x4A, 0x01, 0x00, 0x02, 0x64, 0x01])
+        reading = vendor_hid.parse_mchose_hub(frame, 0x13)
+        self.assertEqual(reading.level, 100)
+        self.assertTrue(reading.charging)
+
+    def test_hub_ilt_packet(self):
+        # command=10, type=5 через три байта, затем процент и статус.
+        frame = bytes([0x13, 0x0A, 0x00, 0x00, 0x00, 0x05, 0x50, 0x10])
+        reading = vendor_hid.parse_mchose_hub(frame, 0x13)
+        self.assertIsNotNone(reading)
+        self.assertEqual(reading.level, 0x50)
+
+    def test_gmouse(self):
+        frame = bytes([0xAA, 0x30, 0, 0, 0, 0, 0, 0, 0x55, 0x01])
+        reading = vendor_hid.parse_mchose_gmouse(frame)
+        self.assertEqual(reading.level, 85)
+        self.assertTrue(reading.charging)
+
+    def test_a5(self):
+        frame = bytearray(65)
+        frame[7] = 0x01
+        frame[8] = 42
+        reading = vendor_hid.parse_mchose_a5(bytes(frame))
+        self.assertEqual(reading.level, 42)
+        self.assertTrue(reading.charging)
+
+    def test_newmouse(self):
+        frame = bytearray(32)
+        frame[0] = 0x4D
+        frame[4] = 0x00
+        frame[5] = 0x09
+        frame[8] = 0x37
+        frame[9] = 0x38
+        frame[10] = 0x18
+        frame[11] = 0x10
+        frame[19] = 0x00
+        frame[20] = 77
+        reading = vendor_hid.parse_mchose_newmouse(bytes(frame))
+        self.assertIsNotNone(reading)
+        self.assertEqual(reading.level, 77)
+
+
+class AjazzParserTests(unittest.TestCase):
+    def test_status(self):
+        reading = vendor_hid.parse_ajazz_status(
+            bytes([0x05, 0x00, 0x00, 0x64, 0x01, 0x01, 0x01, 0x02])
+        )
+        self.assertIsNotNone(reading)
+        self.assertEqual(reading.level, 100)
+
+    def test_zero_is_not_a_level(self):
+        self.assertIsNone(
+            vendor_hid.parse_ajazz_status(
+                bytes([0x05, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x02])
+            )
+        )
+
+    def test_rejects_reconnect_garbage(self):
+        self.assertIsNone(
+            vendor_hid.parse_ajazz_status(bytes([0x05, 0xAD, 0x04, 0x01, 0x00]))
+        )
+
+    def test_bare_frame_without_report_id(self):
+        reading = vendor_hid.parse_ajazz_status(bytes([0x00, 0x00, 0x50, 0x01]))
+        self.assertEqual(reading.level, 0x50)
+
+    def test_shared_dongle_frame(self):
+        frame = bytes([0x05, 0x01, 0x00, 0x64, 0x00, 0x00, 0x01, 0x02, 0x00, 0x00])
+        reading = vendor_hid.parse_ajazz_status(frame)
+        self.assertIsNotNone(reading)
+        self.assertEqual(reading.level, 100)
+
+    def test_shared_dongle_offline_is_rejected(self):
+        frame = bytes([0x05, 0x01, 0x00, 0x64, 0x00, 0x01, 0x01, 0x02, 0x00, 0x00])
+        self.assertIsNone(vendor_hid.parse_ajazz_status(frame))
+
+    def test_modern_aj139(self):
+        frame = bytearray(65)
+        frame[0] = 0x00
+        frame[1] = 0x10
+        frame[3] = 0x01
+        frame[4] = 0x0B
+        frame[5:9] = b"M129"
+        frame[13] = 0x01
+        frame[14] = 88
+        reading = vendor_hid.parse_ajazz_modern(bytes(frame))
+        self.assertIsNotNone(reading)
+        self.assertEqual(reading.level, 88)
+        self.assertTrue(reading.charging)
+
+    def test_modern_requires_model(self):
+        frame = bytearray(65)
+        frame[1] = 0x10
+        frame[3] = 0x01
+        frame[4] = 0x0B
+        frame[5:9] = b"XXXX"
+        frame[14] = 88
+        self.assertIsNone(vendor_hid.parse_ajazz_modern(bytes(frame)))
+
+    def test_modern_event(self):
+        reading = vendor_hid.parse_ajazz_event(bytes([0x00, 0xC0, 0x01, 0x50, 0x01]))
+        self.assertIsNotNone(reading)
+        self.assertEqual(reading.level, 0x50)
+        self.assertTrue(reading.charging)
+
+    def test_legacy_aj139(self):
+        frame = bytearray(17)
+        frame[0] = 0x09
+        frame[1] = 0x04
+        frame[5] = 0x02
+        frame[6] = 95
+        frame[7] = 0x00
+        frame[16] = (0x55 - sum(frame[:16])) & 0xFF
+        reading = vendor_hid.parse_ajazz_legacy(bytes(frame))
+        self.assertIsNotNone(reading)
+        self.assertEqual(reading.level, 95)
+        self.assertFalse(reading.charging)
+
+    def test_legacy_bad_checksum(self):
+        frame = bytearray(17)
+        frame[0] = 0x09
+        frame[1] = 0x04
+        frame[5] = 0x02
+        frame[6] = 95
+        self.assertIsNone(vendor_hid.parse_ajazz_legacy(bytes(frame)))
+
+
+class DeviceClassificationTests(unittest.TestCase):
+    def test_keyboard_by_product(self):
+        infos = [{"product_string": "2.4G Wireless Keyboard", "manufacturer_string": "MCHOSE"}]
+        self.assertEqual(vendor_hid._kind_hint(infos), "keyboard")
+
+    def test_mouse_by_product(self):
+        infos = [{"product_string": "MCHOSE A7 V2 Ultra", "manufacturer_string": "MCHOSE"}]
+        self.assertEqual(vendor_hid._kind_hint(infos), "mouse")
+
+    def test_keyboard_by_usage(self):
+        infos = [{"product_string": "Receiver", "usage_page": 0x0001, "usage": 0x0006}]
+        self.assertEqual(vendor_hid._kind_hint(infos), "keyboard")
+
+    def test_audio_is_never_handled(self):
+        info = {
+            "vendor_id": 0x046D,
+            "product_id": 0x0ACB,
+            "product_string": "G435 Wireless Gaming Headset",
+        }
+        self.assertFalse(vendor_hid.is_vendor_handled(info))
+
+    def test_attack_shark_is_left_to_core(self):
+        self.assertFalse(
+            vendor_hid.is_vendor_handled({"vendor_id": 0x1D57, "product_id": 0xFA60})
+        )
+
+    def test_rongyuan_keyboard_is_left_to_keyboard_reader(self):
+        self.assertFalse(
+            vendor_hid.is_vendor_handled(
+                {"vendor_id": 0x3151, "product_id": 0x4011}
+            )
+        )
+
+    def test_ajazz_on_sonix_vid(self):
+        self.assertTrue(
+            vendor_hid.is_vendor_handled(
+                {"vendor_id": 0x3151, "product_id": 0x5007}
+            )
+        )
+
+
+class _FakeDevice:
+    def __init__(
+        self,
+        frame: bytes,
+        opened: list[str],
+        path: str,
+        read_frame: bytes = b"",
+    ):
+        self.frame = frame
+        self.opened = opened
+        self.path = path
+        self.read_frame = read_frame
+        self.sent: list[bytes] = []
+        self.closed = False
+
+    def open_path(self, path) -> None:
+        self.opened.append(path)
+
+    def send_feature_report(self, data) -> int:
+        self.sent.append(bytes(data))
+        return len(data)
+
+    def get_feature_report(self, _report_id, _size):
+        return list(self.frame)
+
+    def write(self, data) -> int:
+        self.sent.append(bytes(data))
+        return len(data)
+
+    def read(self, _size, _timeout):
+        return self.read_frame
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _FakeHid:
+    def __init__(self, infos, frame: bytes, opened: list[str], read_frame: bytes = b""):
+        self.infos = infos
+        self.frame = frame
+        self.opened = opened
+        self.read_frame = read_frame
+
+    def enumerate(self, *_args, **_kwargs):
+        return self.infos
+
+    def device(self):
+        return _FakeDevice(self.frame, self.opened, "", self.read_frame)
+
+
+class VendorSourceTests(unittest.TestCase):
+    def test_reads_mchose_and_skips_audio(self):
+        opened: list[str] = []
+        infos = [
+            {
+                "vendor_id": 0x046D,
+                "product_id": 0x0ACB,
+                "product_string": "G435 Wireless Gaming Headset",
+                "path": b"audio",
+                "interface_number": 3,
+            },
+            {
+                "vendor_id": 0x3837,
+                "product_id": 0x100B,
+                "product_string": "MCHOSE A7 V2 Ultra",
+                "path": b"mchose",
+                "interface_number": 2,
+                "usage_page": 0xFF00,
+                "usage": 0x0002,
+            },
+        ]
+        fake = _FakeHid(infos, bytes([0x13, 0x4A, 0x01, 0x00, 0x02, 0x55, 0x01]), opened)
+        source = vendor_hid.VendorHidSource()
+        with mock.patch.object(vendor_hid, "hid", fake):
+            states = source.poll()
+
+        self.assertEqual(len(states), 1)
+        self.assertEqual(states[0]["level"], 0x55)
+        self.assertIn(b"mchose", opened)
+        self.assertNotIn(b"audio", opened)
+
+    def test_cache_avoids_second_open(self):
+        opened: list[str] = []
+        infos = [
+            {
+                "vendor_id": 0x248A,
+                "product_id": 0x5C2F,
+                "product_string": "AJAZZ AJ159",
+                "path": b"ajazz",
+                "interface_number": 1,
+            }
+        ]
+        fake = _FakeHid(infos, bytes([0x05, 0x00, 0x00, 0x64]), opened)
+        source = vendor_hid.VendorHidSource()
+        with mock.patch.object(vendor_hid, "hid", fake):
+            first = source.poll()
+            second = source.poll()
+
+        self.assertEqual(first, second)
+        self.assertEqual(opened.count(b"ajazz"), 1)
+
+    def test_reads_modern_aj139(self):
+        opened: list[str] = []
+        frame = bytearray(65)
+        frame[1] = 0x10
+        frame[3] = 0x01
+        frame[4] = 0x0B
+        frame[5:9] = b"M129"
+        frame[13] = 0x00
+        frame[14] = 88
+        infos = [
+            {
+                "vendor_id": 0x248A,
+                "product_id": 0x5C2F,
+                "product_string": "AJAZZ AJ139 Pro",
+                "path": b"aj139",
+                "interface_number": 2,
+            }
+        ]
+        fake = _FakeHid(infos, b"", opened, bytes(frame))
+        source = vendor_hid.VendorHidSource()
+        with mock.patch.object(vendor_hid, "hid", fake):
+            states = source.poll()
+
+        self.assertEqual(len(states), 1)
+        self.assertEqual(states[0]["level"], 88)
+
+    def test_diagnose_lists_devices(self):
+        opened: list[str] = []
+        infos = [
+            {
+                "vendor_id": 0x3837,
+                "product_id": 0x100B,
+                "product_string": "MCHOSE A7 V2 Ultra",
+                "path": b"mchose",
+                "interface_number": 2,
+            }
+        ]
+        fake = _FakeHid(infos, bytes([0x13, 0x4A, 0x01, 0x00, 0x02, 0x55, 0x01]), opened)
+        with mock.patch.object(vendor_hid, "hid", fake):
+            lines = vendor_hid.diagnose()
+
+        self.assertTrue(any("3837:100b" in line for line in lines))
+        self.assertTrue(any("85%" in line for line in lines))
+
+
+if __name__ == "__main__":
+    unittest.main()

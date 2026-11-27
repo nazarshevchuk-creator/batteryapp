@@ -1,0 +1,934 @@
+"""Vendor HID: заряд 2.4G-мышей и клавиатур через их родной протокол.
+
+Большинство беспроводных комплектов (MCHOSE, AJAZZ, Attack Shark и т.п.)
+не отдают заряд через стандартные HID-коллекции. Их донгл понимает только
+vendor-команды. Здесь собраны read-only запросы, снятые с официальных
+драйверов и открытых проектов:
+
+* MCHOSE: feature report ``0x11`` (XOR 0xFF), HUB ``0x13``/``0x06``,
+  новый ``0x4D``/``0x0900``, ``gmouse`` и старый A5 ``0x83``;
+* AJAZZ: status report ``0x05`` (после опроса ``0xF7``).
+
+Модуль никогда не открывает аудиоустройства: G435 и подобные отсекаются
+по VID/PID и по имени до вызова ``open_path``. Запросы только читают
+состояние, настройки устройства не меняются.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import time
+from dataclasses import dataclass
+
+try:  # hidapi: на Windows обязателен, на Linux ставится из requirements
+    import hid  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover — зависит от окружения
+    hid = None  # type: ignore[assignment]
+
+from .logging_util import log
+from .sources import classify_kind, is_audio, make_state
+
+# ---------------------------------------------------------------------------
+# Идентификаторы
+# ---------------------------------------------------------------------------
+
+# Logitech G435: чтение батареи переводит донгл в bootloader и рвёт звук.
+AUDIO_IDS = {(0x046D, 0x0ACB)}
+
+# Xenta / Attack Shark читает отдельный драйвер в core.py, здесь не трогаем.
+SKIP_VIDS = {0x1D57}
+
+MCHOSE_VIDS = {0x3837, 0x5253, 0x2023, 0x41E4, 0xA8A5}
+AJAZZ_VIDS = {0x248A, 0x249A, 0x3554, 0x25A7}
+# SONiX VID 0x3151 делят клавиатуры ROYUAN и мыши AJAZZ. Берём только
+# известные PID мышей, чтобы не мешать драйверу клавиатуры.
+AJAZZ_3151_PIDS = {0x4026, 0x4027, 0x4028, 0x5007, 0x5008}
+
+MCHOSE_KEYBOARD_PIDS = {0x2001}  # G87 и родственные Compx-клавиатуры
+
+MODEL_NAMES = {
+    (0x3837, 0x1018): "MCHOSE A5 V3 Ultra+",
+    (0x3837, 0x100B): "MCHOSE A7 V2 Ultra",
+    (0x3837, 0x4019): "MCHOSE A7 V2 Ultra",
+    (0x3837, 0x4011): "MCHOSE A7e",
+    (0x3837, 0x4012): "MCHOSE A7e",
+    (0x3837, 0x4013): "MCHOSE A7e",
+    (0x3837, 0x4042): "MCHOSE G3 V2 Pro",
+    (0x3837, 0x418C): "MCHOSE G3 V2",
+    (0x3837, 0x4033): "MCHOSE A7 V3 Ultra+",
+    (0x5253, 0x1020): "MCHOSE L7 Ultra",
+    (0x5253, 0x00B1): "MCHOSE L7 Ultra",
+    (0x5253, 0x1021): "MCHOSE A7",
+    (0x41E4, 0x2001): "MCHOSE G87",
+    (0xA8A5, 0x2255): "MCHOSE G3 A",
+}
+
+
+@dataclass
+class Reading:
+    """Один успешный ответ устройства."""
+
+    level: int
+    charging: bool = False
+    status: str = ""
+    protocol: str = ""
+    model: str | None = None
+
+
+# ---------------------------------------------------------------------------
+# Разбор кадров (чистые функции — их удобно проверять тестами)
+# ---------------------------------------------------------------------------
+
+def _xor_ff(data: bytes) -> bytes:
+    return bytes(byte ^ 0xFF for byte in data)
+
+
+def _plausible(level: int | None) -> bool:
+    return isinstance(level, int) and 1 <= level <= 100
+
+
+def parse_mchose_native11(frame: bytes) -> Reading | None:
+    """Ответ на feature report ``0x11`` (XOR-обфускация).
+
+    Раскладка у разных прошивок слегка гуляет, поэтому после команды
+    ``0x06`` проверяем несколько позиций байта заряда. Значение обязано
+    быть 1..100, а следующий байт — статусом зарядки 0/1/2.
+    """
+    if len(frame) < 13:
+        return None
+    data = frame[1:] if frame[0] == 0x11 else frame
+    if len(data) < 12:
+        return None
+    payload = _xor_ff(data)
+    if payload[0] != 0x06:
+        return None
+
+    vid = payload[1] | (payload[2] << 8)
+    if vid in (0, 0xFFFF):
+        return None
+
+    flags = payload[9]
+    if (flags & 0x07) in (6, 7):  # мышь спит или выключена
+        return None
+
+    for index in (10, 9, 11, 13):
+        if index + 1 >= len(payload):
+            continue
+        level = payload[index]
+        charge = payload[index + 1]
+        if _plausible(level) and charge in (0, 1, 2):
+            return Reading(
+                level=level,
+                charging=charge == 1,
+                status="заряжается" if charge == 1 else "",
+                protocol="mchose-0x11",
+            )
+    return None
+
+
+def parse_mchose_hub(frame: bytes, report_id: int) -> Reading | None:
+    """Ответ HUB-протокола MCHOSE (``0x13`` для 2.4G, ``0x06`` для провода)."""
+    if len(frame) < 6:
+        return None
+    if frame[0] == report_id:
+        data = frame[1:]
+    elif frame[0] in (0x0A, 0x4A):
+        data = frame
+    else:
+        return None
+
+    # A5 V3 / G87: 13 4a 01 00 02 34 01 ... <sum>
+    if len(data) >= 6 and data[0] == 0x4A and data[1] == 0x01 and data[3] == 0x02:
+        level = data[4]
+        charge = data[5]
+        if _plausible(level) and charge != 0xFF:
+            return Reading(
+                level=level,
+                charging=charge == 1,
+                status="заряжается" if charge == 1 else "",
+                protocol=f"mchose-hub{report_id:02x}",
+            )
+
+    # Старый web-HUB: command=10, type=5, затем процент и упакованный статус.
+    for space in (3, 0):
+        for start in range(len(frame)):
+            if frame[start] != 10:
+                continue
+            type_index = start + 1 + space
+            if type_index + 2 >= len(frame) or frame[type_index] != 5:
+                continue
+            level = frame[type_index + 1]
+            packed = frame[type_index + 2]
+            if _plausible(level) and packed != 0xFF:
+                return Reading(
+                    level=level,
+                    charging=(packed >> 4) == 1,
+                    status="заряжается" if (packed >> 4) == 1 else "",
+                    protocol=f"mchose-hub{report_id:02x}",
+                )
+
+    # Некоторые прошивки кладут значения по фиксированному смещению.
+    bases = (0, 1, 6, 7) if report_id == 0x13 else (6, 7, 0, 1)
+    for base in bases:
+        if len(data) < base + 2:
+            continue
+        level = data[base]
+        packed = data[base + 1]
+        if _plausible(level) and packed != 0xFF and (packed & 0x0F) <= 2:
+            return Reading(
+                level=level,
+                charging=(packed >> 4) == 1,
+                status="заряжается" if (packed >> 4) == 1 else "",
+                protocol=f"mchose-hub{report_id:02x}",
+            )
+    return None
+
+
+def parse_mchose_newmouse(frame: bytes) -> Reading | None:
+    """Ответ нового SDK ``0x4D`` / команда ``0x0900``."""
+    if len(frame) < 22 or frame[0] != 0x4D:
+        return None
+    body = frame[1:]
+    if body[3] != 0x00 or body[4] != 0x09:
+        return None
+    payload = body[7:]
+    if len(payload) < 14:
+        return None
+    mouse_vid = payload[0] | (payload[1] << 8)
+    mouse_pid = payload[2] | (payload[3] << 8)
+    if mouse_vid in (0, 0xFFFF) or mouse_pid in (0, 0xFFFF):
+        return None
+    level = payload[12]
+    charge = payload[11]
+    if not _plausible(level):
+        return None
+    return Reading(
+        level=level,
+        charging=charge == 1,
+        status="заряжается" if charge == 1 else "",
+        protocol="mchose-0x4d",
+    )
+
+
+def parse_mchose_notification(frame: bytes) -> Reading | None:
+    """Уведомление ``0x0600`` того же SDK (мышь сама присылает заряд)."""
+    if len(frame) < 22 or frame[0] != 0x4D:
+        return None
+    body = frame[1:]
+    if body[3] != 0x00 or body[4] != 0x06:
+        return None
+    payload = body[7:]
+    if len(payload) < 13 or not (payload[0] & 0x02):
+        return None
+    level = payload[3]
+    if not _plausible(level):
+        return None
+    return Reading(level=level, protocol="mchose-0x0600")
+
+
+def parse_mchose_gmouse(frame: bytes) -> Reading | None:
+    """Ответ ``gmouse``: ``aa 30 ...``, заряд на смещении +8."""
+    if len(frame) >= 2 and frame[0] == 0xAA and frame[1] == 0x30:
+        offset = 0
+    elif len(frame) >= 3 and frame[1] == 0xAA and frame[2] == 0x30:
+        offset = 1
+    else:
+        return None
+    if len(frame) < offset + 10:
+        return None
+    level = frame[offset + 8]
+    charge = frame[offset + 9]
+    if not _plausible(level) or charge == 0xFF:
+        return None
+    return Reading(
+        level=level,
+        charging=charge == 1,
+        status="заряжается" if charge == 1 else "",
+        protocol="mchose-gmouse",
+    )
+
+
+def parse_mchose_a5(frame: bytes) -> Reading | None:
+    """Старый A5/AX5: процент в байте 8, статус в байте 7."""
+    if len(frame) < 9:
+        return None
+    charge = frame[7]
+    level = frame[8]
+    if not _plausible(level) or charge == 0xFF:
+        return None
+    return Reading(
+        level=level,
+        charging=charge == 1,
+        status="заряжается" if charge == 1 else "",
+        protocol="mchose-a5",
+    )
+
+
+def parse_ajazz_status(frame: bytes) -> Reading | None:
+    """Статус AJAZZ: ``05 00 00 <percent> 01 01 01 02``.
+
+    После переподключения донгл может отдать мусор вида
+    ``05 ad 04 01 ...`` — байты 1 и 2 обязаны быть нулями.
+
+    У парных донглов (клавиатура + мышь) встречается общий кадр
+    ``05 01 00 <pct> .. 00 01 .. 02 .. 00``: его принимаем только когда
+    все флаги говорят, что мышь на связи.
+    """
+    if len(frame) < 4:
+        return None
+    if (
+        frame[0] == 0x05
+        and len(frame) >= 10
+        and frame[1] <= 1
+        and frame[4] <= 1
+        and frame[5] <= 1
+        and frame[6] <= 1
+        and frame[7] in (2, 3)
+        and frame[9] <= 1
+    ):
+        if frame[1] != 1 or frame[5] != 0 or frame[6] != 1 or frame[9] != 0:
+            return None
+        level = frame[3]
+        if _plausible(level):
+            return Reading(level=level, protocol="ajazz-0x05-shared")
+        return None
+
+    index = 3 if frame[0] == 0x05 else 2
+    if len(frame) <= index:
+        return None
+    if any(frame[1:index]):
+        return None
+    level = frame[index]
+    if not _plausible(level):
+        return None
+    return Reading(level=level, protocol="ajazz-0x05")
+
+
+def parse_ajazz_modern(frame: bytes) -> Reading | None:
+    """AJ139 Pro ревизии 2: ответ на output-запрос ``00 10``.
+
+    В ответе ``00 10 00 01 0B 'M129' ...`` заряд лежит в байте 14,
+    флаг зарядки — в байте 13. Модель M129 обязательна: VID/PID у разных
+    мышей общие, без неё легко принять чужой ответ за батарею.
+    """
+    if len(frame) < 15:
+        return None
+    if frame[0] != 0x00 or frame[1] != 0x10:
+        return None
+    if frame[2] != 0x00 or frame[3] != 0x01 or frame[4] < 11:
+        return None
+    if frame[5:9] != b"M129":
+        return None
+    level = frame[14]
+    if level == 0xFF:  # зарядка без достоверного процента
+        return None
+    if not _plausible(level):
+        return None
+    charge = frame[13]
+    return Reading(
+        level=level,
+        charging=charge != 0,
+        status="заряжается" if charge else "",
+        protocol="ajazz-0x10",
+    )
+
+
+def parse_ajazz_event(frame: bytes) -> Reading | None:
+    """Событие ``00 C0 <link> <level> <flag>`` того же AJ139 Pro."""
+    if len(frame) < 5 or frame[0] != 0x00 or frame[1] != 0xC0:
+        return None
+    if frame[2] != 0x01:
+        return None
+    level = frame[3]
+    if level == 0xFF or not _plausible(level):
+        return None
+    charge = frame[4]
+    return Reading(
+        level=level,
+        charging=charge != 0,
+        status="заряжается" if charge else "",
+        protocol="ajazz-0xc0",
+    )
+
+
+def parse_ajazz_legacy(frame: bytes) -> Reading | None:
+    """AJ139 Pro ревизии 1: 17-байтовый ответ на команду ``04``.
+
+    Ответ ``09 04 00 00 00 02 <pct> <charge> ... <sum>``, сумма всех
+    17 байт по модулю 256 равна ``0x55``.
+    """
+    if len(frame) < 17:
+        return None
+    if frame[0] != 0x09 or frame[1] != 0x04:
+        return None
+    if frame[2] != 0x00 or frame[3] != 0x00 or frame[4] != 0x00:
+        return None
+    if frame[5] != 0x02:
+        return None
+    if (sum(frame) & 0xFF) != 0x55:
+        return None
+    level = frame[6]
+    charge = frame[7]
+    if not _plausible(level) or charge > 1:
+        return None
+    return Reading(
+        level=level,
+        charging=charge == 1,
+        status="заряжается" if charge else "",
+        protocol="ajazz-aj139-legacy",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Запросы к устройству
+# ---------------------------------------------------------------------------
+
+def _send_feature(dev, data: bytes) -> bool:
+    try:
+        return int(dev.send_feature_report(bytes(data))) >= 0
+    except Exception:  # noqa: BLE001 — устройство могло уйти в сон
+        return False
+
+
+def _get_feature(dev, report_id: int, length: int = 65) -> bytes:
+    try:
+        return bytes(dev.get_feature_report(report_id, length))
+    except Exception:  # noqa: BLE001
+        return b""
+
+
+def _read(dev, length: int = 65, timeout_ms: int = 250) -> bytes:
+    try:
+        return bytes(dev.read(length, timeout_ms))
+    except Exception:  # noqa: BLE001
+        return b""
+
+
+def _write(dev, data: bytes) -> bool:
+    try:
+        return int(dev.write(bytes(data))) > 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def read_mchose_native11(dev) -> Reading | None:
+    for size in (65, 21):
+        query = bytearray([0xFF] * size)
+        query[0] = 0x11
+        query[1] = 0x06 ^ 0xFF
+        if not _send_feature(dev, query):
+            continue
+        time.sleep(0.25)
+        reading = parse_mchose_native11(_get_feature(dev, 0x11, 65))
+        if reading is not None:
+            return reading
+        time.sleep(1.6)
+        reading = parse_mchose_native11(_get_feature(dev, 0x11, 65))
+        if reading is not None:
+            return reading
+    return None
+
+
+def read_mchose_hub(dev, report_id: int) -> Reading | None:
+    for size in (21, 65, 20, 64):
+        query = bytearray(size)
+        query[0] = report_id
+        if report_id == 0x13:
+            query[1] = 0x4A
+            query[2] = 0x01
+        else:
+            query[1] = 0x87
+            if size > 6:
+                query[4] = 0x01
+                query[6] = 0x02
+
+        if _send_feature(dev, query):
+            time.sleep(0.12)
+            reading = parse_mchose_hub(_get_feature(dev, report_id, 65), report_id)
+            if reading is not None:
+                return reading
+
+        # Часть ресиверов принимает команду как output report, а ответ
+        # присылает обычным input report.
+        if not _write(dev, query):
+            continue
+        deadline = time.monotonic() + 1.2
+        while time.monotonic() < deadline:
+            reading = parse_mchose_hub(_read(dev, 65, 250), report_id)
+            if reading is not None:
+                return reading
+    return None
+
+
+def read_mchose_newmouse(dev) -> Reading | None:
+    for size in (65, 64):
+        packet = bytearray(size)
+        packet[0] = 0x4D
+        packet[1] = 0x01
+        packet[2] = 0x01
+        packet[3] = 0x00
+        packet[4] = 0x00  # 0x0900 little-endian
+        packet[5] = 0x09
+        packet[6] = 0x00
+        packet[7] = 0x00
+        checksum = 0
+        for byte in packet[2:8]:
+            checksum ^= byte
+        packet[8] = checksum
+
+        if not _write(dev, packet):
+            continue
+        deadline = time.monotonic() + 1.8
+        while time.monotonic() < deadline:
+            frame = _read(dev, 128, 300)
+            if not frame:
+                continue
+            reading = parse_mchose_newmouse(frame) or parse_mchose_notification(frame)
+            if reading is not None:
+                return reading
+    return None
+
+
+def read_mchose_gmouse(dev) -> Reading | None:
+    packet = bytearray(65)
+    packet[1:9] = b"\x55\x30\xa5\x0b\x2e\x01\x01\x01"
+    if not _write(dev, packet):
+        return None
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        reading = parse_mchose_gmouse(_read(dev, 65, 300))
+        if reading is not None:
+            return reading
+    return None
+
+
+def read_mchose_a5(dev) -> Reading | None:
+    query = bytearray(65)
+    query[3] = 0x02
+    query[4] = 0x02
+    query[6] = 0x83
+    if not _send_feature(dev, query):
+        return None
+    time.sleep(0.06)
+    return parse_mchose_a5(_get_feature(dev, 0x00, 65))
+
+
+def read_ajazz(dev) -> Reading | None:
+    lengths = (65, 67, 64, 33)
+
+    # Сначала пассивно: некоторые прошивки уже держат статус готовым.
+    for length in lengths:
+        for report_id in (0x05, 0x00):
+            reading = parse_ajazz_status(_get_feature(dev, report_id, length))
+            if reading is not None:
+                return reading
+
+    # Затем heartbeat 0xF7, как это делает официальный драйвер.
+    for length in lengths:
+        poll = bytearray(length)
+        poll[0] = 0x00
+        poll[1] = 0xF7
+        if not _send_feature(dev, poll):
+            continue
+        time.sleep(0.05)
+        for report_id in (0x05, 0x00):
+            reading = parse_ajazz_status(_get_feature(dev, report_id, length))
+            if reading is not None:
+                return reading
+    return None
+
+
+def read_ajazz_modern(dev) -> Reading | None:
+    """AJ139 Pro ревизии 2: output ``00 10`` и чтение input-отчётов."""
+    for length in (65, 33):
+        packet = bytearray(length)
+        packet[1] = 0x10
+        if not _write(dev, packet):
+            continue
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            frame = _read(dev, length, 250)
+            if not frame:
+                continue
+            reading = parse_ajazz_modern(frame) or parse_ajazz_event(frame)
+            if reading is not None:
+                return reading
+    return None
+
+
+def read_ajazz_legacy(feature_dev, input_dev) -> Reading | None:
+    """AJ139 Pro ревизии 1: запрос в feature-интерфейс, ответ в input."""
+    query = bytearray(17)
+    query[0] = 0x08
+    query[1] = 0x04
+    checksum = (0x55 - sum(query[:16])) & 0xFF
+    query[16] = checksum
+    if not _send_feature(feature_dev, query):
+        return None
+    deadline = time.monotonic() + 0.8
+    while time.monotonic() < deadline:
+        reading = parse_ajazz_legacy(_read(input_dev, 17, 100))
+        if reading is not None:
+            return reading
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Определение типа устройства
+# ---------------------------------------------------------------------------
+
+def _device_key(info: dict) -> str:
+    raw = info.get("serial_number") or info.get("path") or ""
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", "replace")
+    digest = hashlib.sha1(str(raw).encode("utf-8", "replace")).hexdigest()[:16]
+    return f"vendor:{int(info.get('vendor_id') or 0):04x}:{int(info.get('product_id') or 0):04x}:{digest}"
+
+
+def _is_known_vendor(info: dict) -> bool:
+    vid = int(info.get("vendor_id") or 0)
+    pid = int(info.get("product_id") or 0)
+    if (vid, pid) in AUDIO_IDS or vid in SKIP_VIDS:
+        return False
+    if vid in MCHOSE_VIDS or vid in AJAZZ_VIDS:
+        return True
+    return vid == 0x3151 and pid in AJAZZ_3151_PIDS
+
+
+def is_vendor_handled(info: dict) -> bool:
+    """Публичная проверка: этот HID-интерфейс обрабатывает vendor-модуль."""
+    return _is_known_vendor(info)
+
+
+def _group_key(info: dict) -> tuple[int, int, str]:
+    serial = info.get("serial_number") or ""
+    if isinstance(serial, bytes):
+        serial = serial.decode("utf-8", "replace")
+    product = info.get("product_string") or ""
+    if isinstance(product, bytes):
+        product = product.decode("utf-8", "replace")
+    return (
+        int(info.get("vendor_id") or 0),
+        int(info.get("product_id") or 0),
+        str(serial or product),
+    )
+
+
+def _kind_hint(infos: list[dict]) -> str:
+    blob = " ".join(
+        str(i.get("product_string") or "") + " " + str(i.get("manufacturer_string") or "")
+        for i in infos
+    )
+    kind = classify_kind(blob)
+    if kind in ("mouse", "keyboard"):
+        return kind
+    usages = {
+        (int(i.get("usage_page") or 0), int(i.get("usage") or 0)) for i in infos
+    }
+    if (0x0001, 0x0006) in usages:
+        return "keyboard"
+    if (0x0001, 0x0002) in usages:
+        return "mouse"
+    vid = int(infos[0].get("vendor_id") or 0)
+    pid = int(infos[0].get("product_id") or 0)
+    if vid == 0x41E4 or pid in MCHOSE_KEYBOARD_PIDS:
+        return "keyboard"
+    return "mouse"
+
+
+def _protocols_for(info: dict, kind: str) -> list[tuple[str, object]]:
+    vid = int(info.get("vendor_id") or 0)
+    pid = int(info.get("product_id") or 0)
+    usage_page = int(info.get("usage_page") or 0)
+
+    if vid in AJAZZ_VIDS or (vid == 0x3151 and pid in AJAZZ_3151_PIDS):
+        return [("ajazz-0x05", read_ajazz), ("ajazz-0x10", read_ajazz_modern)]
+
+    protocols: list[tuple[str, object]] = []
+    if vid == 0x2023:
+        protocols.append(("mchose-a5", read_mchose_a5))
+    if vid == 0x5253 and pid == 0x1021:
+        protocols.append(("mchose-0x11", read_mchose_native11))
+    if usage_page == 0xFF01:
+        protocols.append(("mchose-gmouse", read_mchose_gmouse))
+
+    if kind == "keyboard":
+        protocols += [
+            ("mchose-hub13", lambda dev: read_mchose_hub(dev, 0x13)),
+            ("mchose-hub06", lambda dev: read_mchose_hub(dev, 0x06)),
+            ("mchose-0x11", read_mchose_native11),
+            ("mchose-0x4d", read_mchose_newmouse),
+        ]
+    else:
+        protocols += [
+            ("mchose-hub13", lambda dev: read_mchose_hub(dev, 0x13)),
+            ("mchose-0x11", read_mchose_native11),
+            ("mchose-0x4d", read_mchose_newmouse),
+            ("mchose-hub06", lambda dev: read_mchose_hub(dev, 0x06)),
+            ("mchose-gmouse", read_mchose_gmouse),
+        ]
+
+    unique: list[tuple[str, object]] = []
+    seen: set[str] = set()
+    for name, func in protocols:
+        if name not in seen:
+            seen.add(name)
+            unique.append((name, func))
+    return unique
+
+
+# ---------------------------------------------------------------------------
+# Источник состояний
+# ---------------------------------------------------------------------------
+
+class VendorHidSource:
+    """Один проход по известным 2.4G-донглам.
+
+    Сканирование недешёвое (несколько feature-запросов на устройство),
+    поэтому результаты кешируются: монитор может звать ``poll()`` каждые
+    10–20 секунд, а реальный опрос идёт не чаще ``MIN_INTERVAL``.
+    """
+
+    name = "vendor-hid"
+    MIN_INTERVAL = 30.0
+
+    def __init__(self, debug: bool = False):
+        self.debug = debug
+        self._cache: dict[str, dict] = {}
+        self._last_scan = 0.0
+        self._protocol_cache: dict[tuple[int, int, str], str] = {}
+
+    def poll(self) -> list[dict]:
+        if hid is None:
+            return []
+        now = time.monotonic()
+        if self._cache and now - self._last_scan < self.MIN_INTERVAL:
+            return [dict(state) for state in self._cache.values()]
+        self._last_scan = now
+
+        try:
+            infos = list(hid.enumerate())
+        except Exception as exc:  # noqa: BLE001
+            log(f"vendor: enumerate не удался: {exc}")
+            return [dict(state) for state in self._cache.values()]
+
+        groups: dict[tuple[int, int, str], list[dict]] = {}
+        for info in infos:
+            if not _is_known_vendor(info):
+                continue
+            product = str(info.get("product_string") or "")
+            manufacturer = str(info.get("manufacturer_string") or "")
+            if is_audio(product, manufacturer):
+                continue
+            if any(word in product.lower() for word in ("dock", "basetta", "charging base")):
+                continue
+            groups.setdefault(_group_key(info), []).append(info)
+
+        found: dict[str, dict] = {}
+        for key, group in groups.items():
+            reading = self._read_group(key, group)
+            if reading is None:
+                continue
+            state = self._make_state(key, group, reading)
+            found[state["key"]] = state
+        self._cache = found
+        return [dict(state) for state in found.values()]
+
+    def _read_group(self, key: tuple[int, int, str], group: list[dict]) -> Reading | None:
+        kind = _kind_hint(group)
+        first = group[0]
+        if (
+            int(first.get("vendor_id") or 0) == 0x25A7
+            and int(first.get("product_id") or 0) in (0xFA7B, 0xFA7C)
+        ):
+            reading = self._read_ajazz_legacy(group)
+            if reading is not None:
+                return reading
+
+        # Vendor-коллекции идут первыми, затем интерфейсы с большим номером.
+        ordered = sorted(
+            group,
+            key=lambda info: (
+                0 if int(info.get("usage_page") or 0) >= 0xFF00 else 1,
+                -int(info.get("interface_number") or 0),
+            ),
+        )
+        cached = self._protocol_cache.get(key)
+
+        for info in ordered:
+            path = info.get("path")
+            if not path:
+                continue
+            try:
+                dev = hid.device()
+                dev.open_path(path)
+            except Exception as exc:  # noqa: BLE001
+                if self.debug:
+                    print(f"[vendor] {path}: не открылся: {exc}", flush=True)
+                continue
+
+            try:
+                protocols = _protocols_for(info, kind)
+                if cached:
+                    protocols.sort(key=lambda item: 0 if item[0] == cached else 1)
+                for name, func in protocols:
+                    try:
+                        reading = func(dev)  # type: ignore[operator]
+                    except Exception as exc:  # noqa: BLE001
+                        if self.debug:
+                            print(f"[vendor] {name}: ошибка {exc}", flush=True)
+                        continue
+                    if reading is not None:
+                        reading.protocol = reading.protocol or name
+                        self._protocol_cache[key] = name
+                        if self.debug:
+                            print(
+                                f"[vendor] {name}: {reading.level}% "
+                                f"{'заряжается' if reading.charging else ''}".rstrip(),
+                                flush=True,
+                            )
+                        return reading
+            finally:
+                try:
+                    dev.close()
+                except Exception:  # noqa: BLE001
+                    pass
+        return None
+
+    def _read_ajazz_legacy(self, group: list[dict]) -> Reading | None:
+        """Парная схема AJ139 Pro rev1: FF02:0002 — запрос, FF01:0000 — ответ."""
+        feature = [
+            info
+            for info in group
+            if int(info.get("usage_page") or 0) == 0xFF02
+            and int(info.get("usage") or 0) == 2
+        ]
+        answer = [
+            info
+            for info in group
+            if int(info.get("usage_page") or 0) == 0xFF01
+            and int(info.get("usage") or 0) == 0
+        ]
+        if not feature or not answer:
+            return None
+
+        handles = []
+        try:
+            for info in (feature[0], answer[0]):
+                path = info.get("path")
+                if not path:
+                    return None
+                dev = hid.device()
+                dev.open_path(path)
+                handles.append(dev)
+            return read_ajazz_legacy(handles[0], handles[1])
+        except Exception as exc:  # noqa: BLE001
+            if self.debug:
+                print(f"[vendor] ajazz-aj139-legacy: ошибка {exc}", flush=True)
+            return None
+        finally:
+            for dev in handles:
+                try:
+                    dev.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def _make_state(
+        self, key: tuple[int, int, str], group: list[dict], reading: Reading
+    ) -> dict:
+        info = group[0]
+        vid = int(info.get("vendor_id") or 0)
+        pid = int(info.get("product_id") or 0)
+        product = str(info.get("product_string") or "").strip()
+        model = reading.model or product or MODEL_NAMES.get((vid, pid)) or f"{vid:04x}:{pid:04x}"
+        return make_state(
+            key=_device_key(info),
+            kind=_kind_hint(group),
+            model=model,
+            level=reading.level,
+            charging=reading.charging,
+            online=True,
+            status=reading.status,
+            source=self.name,
+            native=reading.protocol,
+        )
+
+
+def diagnose() -> list[str]:
+    """Строки для diagnose.txt: что видно и что ответило устройство."""
+    if hid is None:
+        return ["vendor: модуль hid не установлен"]
+    try:
+        infos = list(hid.enumerate())
+    except Exception as exc:  # noqa: BLE001
+        return [f"vendor: enumerate не удался: {exc}"]
+
+    lines: list[str] = []
+    groups: dict[tuple[int, int, str], list[dict]] = {}
+    for info in infos:
+        if not _is_known_vendor(info):
+            continue
+        product = str(info.get("product_string") or "")
+        manufacturer = str(info.get("manufacturer_string") or "")
+        if is_audio(product, manufacturer):
+            continue
+        groups.setdefault(_group_key(info), []).append(info)
+
+    if not groups:
+        lines.append("vendor: известных 2.4G-донглов не найдено")
+    source = VendorHidSource()
+    for key, group in groups.items():
+        kind = _kind_hint(group)
+        first = group[0]
+        vid = int(first.get("vendor_id") or 0)
+        pid = int(first.get("product_id") or 0)
+        if vid == 0x25A7 and pid in (0xFA7B, 0xFA7C):
+            reading = source._read_ajazz_legacy(group)
+            if reading is not None:
+                lines.append(
+                    f"vendor: {vid:04x}:{pid:04x} -> "
+                    f"ajazz-aj139-legacy: {reading.level}%"
+                )
+                continue
+        for info in sorted(group, key=lambda i: -int(i.get("interface_number") or 0)):
+            vid = int(info.get("vendor_id") or 0)
+            pid = int(info.get("product_id") or 0)
+            product = info.get("product_string") or ""
+            usage_page = int(info.get("usage_page") or 0)
+            usage = int(info.get("usage") or 0)
+            head = (
+                f"vendor: {vid:04x}:{pid:04x} iface={info.get('interface_number')} "
+                f"usage={usage_page:04x}/{usage:04x} kind={kind} {product!r}"
+            )
+            path = info.get("path")
+            if not path:
+                lines.append(head + " -> нет path")
+                continue
+            try:
+                dev = hid.device()
+                dev.open_path(path)
+            except Exception as exc:  # noqa: BLE001
+                lines.append(head + f" -> не открылся: {exc}")
+                continue
+            try:
+                for name, func in _protocols_for(info, kind):
+                    try:
+                        reading = func(dev)  # type: ignore[operator]
+                    except Exception as exc:  # noqa: BLE001
+                        lines.append(head + f" -> {name}: ошибка {exc}")
+                        continue
+                    if reading is not None:
+                        lines.append(
+                            head
+                            + f" -> {name}: {reading.level}%"
+                            + (" зарядка" if reading.charging else "")
+                        )
+                        break
+                else:
+                    lines.append(head + " -> ни один протокол не ответил")
+            finally:
+                try:
+                    dev.close()
+                except Exception:  # noqa: BLE001
+                    pass
+    return lines

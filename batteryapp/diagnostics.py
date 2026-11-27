@@ -110,6 +110,13 @@ def collect(monitor=None) -> str:
     ]
     lines.extend(_hid_lines())
     lines.append("")
+    try:
+        from .vendor_hid import diagnose as vendor_diagnose
+
+        lines.extend(vendor_diagnose())
+    except Exception as exc:  # noqa: BLE001 — диагностика не должна падать
+        lines.append(f"vendor: ошибка диагностики: {exc}")
+    lines.append("")
     lines.extend(_windows_bluetooth_lines())
     if monitor is not None:
         lines.append("")

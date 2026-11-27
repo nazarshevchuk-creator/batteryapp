@@ -38,6 +38,7 @@ from .core import (
 )
 from .logging_util import log
 from .sources import classify_kind, is_audio, make_state, merge_states
+from .vendor_hid import VendorHidSource, is_vendor_handled
 
 if sys.platform == "win32" and hid is None:
     log("windows: модуль hid не импортирован — HID-устройства недоступны")
@@ -325,15 +326,19 @@ class WindowsKeyboardReader:
         if preferred:
             return preferred
         # Windows не всегда отдаёт usage из дескриптора. Тогда, как и на
-        # Linux, пробуем все интерфейсы этого VID, кроме аудио: запрос 0xF7
-        # только читает статус и ничего не меняет.
-        return [
-            d for d in devices
-            if not is_audio(
-                str(d.get("product_string") or ""),
-                str(d.get("manufacturer_string") or ""),
-            )
-        ]
+        # Linux, пробуем все интерфейсы этого VID, кроме аудио и устройств,
+        # которые уже ведёт vendor-модуль (мыши AJAZZ на том же VID 0x3151).
+        # Запрос 0xF7 только читает статус и ничего не меняет.
+        result = []
+        for d in devices:
+            product = str(d.get("product_string") or "")
+            manufacturer = str(d.get("manufacturer_string") or "")
+            if is_audio(product, manufacturer) or is_vendor_handled(d):
+                continue
+            if any(word in product.lower() for word in ("mouse", "мышь", "мышк")):
+                continue
+            result.append(d)
+        return result
 
     def _run(self) -> None:
         while not self._stop.is_set():
@@ -529,6 +534,8 @@ class WindowsHidBatterySource:
                 continue
             if vid == MOUSE_VID and pid == MOUSE_PID:
                 continue
+            if is_vendor_handled(info):
+                continue
             if vid == KEYBOARD_VID:
                 continue
             product = str(info.get("product_string") or "")
@@ -602,7 +609,11 @@ class WindowsMonitor:
         self.keyboard = WindowsKeyboardReader(debug=debug)
         self.notifier = Notifier() if notify else None
         self.history = HistoryStore() if history else None
-        self.sources = [WindowsBluetoothSource(), WindowsHidBatterySource()]
+        self.sources = [
+            WindowsBluetoothSource(),
+            VendorHidSource(debug=debug),
+            WindowsHidBatterySource(),
+        ]
         self._external: dict[str, dict] = {}
         self._external_seen: dict[str, float] = {}
         self._external_lock = threading.Lock()

@@ -1,5 +1,17 @@
 # Мышь Xenta / Attack Shark 2.4G (1d57:fa60): доступ к status-коллекции.
 SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1d57", ATTRS{idProduct}=="fa60", TAG+="uaccess"
 
-# Клавиатуры и 2.4G-ресиверы Rongyuan (3151:*).
+# Клавиатуры и 2.4G-ресиверы Rongyuan / AJAZZ на SONiX VID (3151:*).
 SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3151", TAG+="uaccess"
+
+# MCHOSE: мыши и клавиатуры на 2.4G-донглах.
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3837", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="5253", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="2023", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="41e4", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="a8a5", TAG+="uaccess"
+
+# AJAZZ: старые 2.4G-донглы (AJ139/AJ179/AJ199).
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="248a", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="249a", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3554", TAG+="uaccess"

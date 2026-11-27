@@ -4,21 +4,21 @@ set -eu
 cd "$(dirname "$0")"
 APP_DIR="$(pwd)"
 
-echo "==> Проверяю Python и Qt (PySide6)"
-PY=python3
-if [ -x ".venv/bin/python" ]; then
-    PY=".venv/bin/python"
-fi
-
-if ! "$PY" -c "import PySide6" >/dev/null 2>&1; then
-    echo "    PySide6 не найден — создаю .venv и ставлю зависимости"
+echo "==> Проверяю Python, Qt (PySide6) и hidapi"
+if [ ! -x ".venv/bin/python" ]; then
+    echo "    Создаю .venv"
     python3 -m venv .venv
-    .venv/bin/python -m pip install --upgrade pip >/dev/null
-    .venv/bin/python -m pip install -r requirements.txt
-    PY=".venv/bin/python"
+fi
+PY=".venv/bin/python"
+
+if ! "$PY" -c "import PySide6" >/dev/null 2>&1 \
+    || ! "$PY" -c "import hid" >/dev/null 2>&1; then
+    echo "    Ставлю зависимости"
+    "$PY" -m pip install --upgrade pip >/dev/null
+    "$PY" -m pip install -r requirements.txt
 fi
 
-"$PY" -c "import PySide6; print('    Qt OK')"
+"$PY" -c "import PySide6, hid; print('    Qt и hidapi OK')"
 
 if ! command -v notify-send >/dev/null 2>&1; then
     echo "ВНИМАНИЕ: notify-send не найден. Уведомления не будут работать." >&2

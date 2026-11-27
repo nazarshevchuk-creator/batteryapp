@@ -7,9 +7,9 @@ from pathlib import Path
 ROOT = Path(SPECPATH).resolve().parent
 ASSETS = ROOT / "batteryapp" / "assets"
 
-hiddenimports = []
+hiddenimports = ["hid"]
 if sys.platform == "win32":
-    hiddenimports += ["batteryapp.windows", "hid", "winotify"]
+    hiddenimports += ["batteryapp.windows", "winotify"]
 
 a = Analysis(
     [str(ROOT / "packaging" / "entry.py")],

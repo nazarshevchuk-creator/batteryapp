@@ -2,7 +2,7 @@
 # Собирает .deb и tar.gz из готового dist/Volt.
 set -eu
 
-VERSION="${1:-0.3.0}"
+VERSION="${1:-0.3.2}"
 ARCH="${2:-amd64}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DIST="$ROOT/dist"

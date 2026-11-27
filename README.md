@@ -18,11 +18,11 @@ Volt показывает заряд беспроводной мыши и кла
 
 **Linux.** Два варианта:
 
-- `volt_0.3.1_amd64.deb` — `sudo apt install ./volt_0.3.1_amd64.deb`;
+- `volt_0.3.2_amd64.deb` — `sudo apt install ./volt_0.3.2_amd64.deb`;
 - `Volt-linux-x86_64.tar.gz` — распаковать и запустить `./Volt`.
 
-В tar.gz-сборке udev-правило нужно поставить отдельно, иначе мышь Attack Shark
-не сможет отдавать заряд:
+В tar.gz-сборке udev-правило нужно поставить отдельно, иначе мышь Attack Shark,
+клавиатура K86 и 2.4G-донглы MCHOSE/AJAZZ не смогут отдавать заряд:
 
 ```sh
 sudo install -Dm644 72-batteryapp.rules /etc/udev/rules.d/72-batteryapp.rules
@@ -55,15 +55,32 @@ sudo udevadm trigger --subsystem-match=hidraw
 - мышь Xenta / Attack Shark `1d57:fa60` — пассивно читаются HID-кадры,
   в устройство ничего не пишется;
 - клавиатура K86 и её 2.4G-ресивер `3151:*` — read-only запрос `0xF7`;
+- 2.4G-мыши и клавиатуры MCHOSE и AJAZZ — их собственные read-only команды
+  через hidapi (см. ниже);
 - периферия с батареей в `/sys/class/power_supply`;
 - Bluetooth-мыши и клавиатуры через BlueZ;
 - остальное через `upower -d`, как запасной вариант.
 
 На Windows:
 
-- та же мышь и клавиатура через hidapi;
+- те же устройства через hidapi, включая MCHOSE и AJAZZ;
 - Bluetooth-устройства через свойство PnP `Bluetooth Battery`;
 - HID-устройства со стандартной battery-коллекцией, если они отдают заряд.
+
+### MCHOSE и AJAZZ
+
+У этих донглов нет стандартной battery-коллекции: заряд отдаётся только по
+родному протоколу. Volt пробует известные варианты по очереди и запоминает тот,
+который ответил:
+
+- MCHOSE: feature report `0x11` (с XOR `0xFF`), HUB `0x13` и `0x06`,
+  новый `0x4D`/`0x0900`, `gmouse` `AA 30`, старый A5 `0x83`;
+- AJAZZ: статус `0x05` после опроса `0xF7`, а также `0x10` и 17-байтовый
+  запрос `04` у AJ139 Pro.
+
+Все запросы только читают состояние, настройки не меняются. Если модель ещё
+не отвечает, пришли `diagnose.txt` из меню «⋮ → Диагностика»: в нём видно,
+какие HID-интерфейсы есть и на что они ответили.
 
 Батарея ноутбука и аудиоустройства не показываются. Если клавиатура подключена
 и кабелем, и донглом, заряд берётся с донгла, а карточка помечается как
@@ -71,8 +88,8 @@ sudo udevadm trigger --subsystem-match=hidraw
 
 ## Linux: запуск из исходников
 
-Нужны Python 3.10+, PySide6 и `notify-send`. Для Bluetooth нужен BlueZ, для
-запасного варианта — UPower.
+Нужны Python 3.10+, PySide6, hidapi и `notify-send`. Для Bluetooth нужен
+BlueZ, для запасного варианта — UPower.
 
 ```sh
 git clone https://github.com/nazarshevchuk-creator/batteryapp.git
@@ -80,8 +97,8 @@ cd batteryapp
 ./install.sh
 ```
 
-Скрипт создаст `.venv`, поставит PySide6, положит udev-правило (спросит sudo),
-иконки и ярлык в меню.
+Скрипт создаст `.venv`, поставит PySide6 и hidapi, положит udev-правило
+(спросит sudo), иконки и ярлык в меню.
 
 ```sh
 ./run.sh
@@ -118,11 +135,11 @@ py -m venv .venv
 ## Сборка
 
 ```sh
-python -m pip install PySide6 pyinstaller
+python -m pip install PySide6 hidapi pyinstaller
 pyinstaller --noconfirm --clean packaging/volt.spec
 ```
 
-На Linux получится `dist/Volt`, потом `sh packaging/build_linux.sh 0.3.1 amd64`
+На Linux получится `dist/Volt`, потом `sh packaging/build_linux.sh 0.3.2 amd64`
 соберёт `.deb` и `.tar.gz`. На Windows получится `dist/Volt.exe`.
 
 GitHub Actions запускает тесты, собирает Linux и Windows, а по тегу `v*`
@@ -136,7 +153,8 @@ python -m unittest discover -s tests -v
 
 Проверяются парсер кадров мыши, подтверждение уровня, зарядка, состояния
 клавиатуры, история, порог уведомлений, sysfs/BlueZ/UPower, фильтрация аудио,
-склейка дублей, Windows-бэкенд и сборка Qt-окна без дисплея.
+склейка дублей, протоколы MCHOSE и AJAZZ, Windows-бэкенд и сборка Qt-окна
+без дисплея.
 
 ## Данные
 
