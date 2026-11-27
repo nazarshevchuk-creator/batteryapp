@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" gradientUnits="userSpaceOnUse" x1="120" y1="80" x2="904" y2="944">
+      <stop offset="0" stop-color="#7c5cff"/>
+      <stop offset="0.55" stop-color="#5b7cff"/>
+      <stop offset="1" stop-color="#22c1ff"/>
+    </linearGradient>
+    <linearGradient id="shine" gradientUnits="userSpaceOnUse" x1="200" y1="120" x2="640" y2="760">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.30"/>
+      <stop offset="0.55" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <mask id="boltCut">
+      <rect width="1024" height="1024" fill="white"/>
+      <path d="M 532 284 L 432 442 L 498 442 L 466 552 L 576 390 L 508 390 Z" fill="black"/>
+    </mask>
+  </defs>
+
+  <!-- Подложка-сквиркл -->
+  <rect x="32" y="32" width="960" height="960" rx="232" fill="url(#bg)"/>
+  <rect x="32" y="32" width="960" height="960" rx="232" fill="url(#shine)"/>
+  <rect x="32" y="32" width="960" height="960" rx="232" fill="none"
+        stroke="#ffffff" stroke-opacity="0.16" stroke-width="6"/>
+
+  <!-- Батарея с вырезанной молнией -->
+  <g mask="url(#boltCut)" fill="#ffffff">
+    <rect x="244" y="230" width="480" height="340" rx="72"/>
+    <rect x="724" y="345" width="58" height="110" rx="18"/>
+  </g>
+
+  <!-- Клавиатура -->
+  <rect x="236" y="660" width="420" height="140" rx="30" fill="#ffffff"/>
+  <g fill="url(#bg)">
+    <rect x="279" y="682" width="40" height="18" rx="6"/>
+    <rect x="328" y="682" width="40" height="18" rx="6"/>
+    <rect x="377" y="682" width="40" height="18" rx="6"/>
+    <rect x="426" y="682" width="40" height="18" rx="6"/>
+    <rect x="475" y="682" width="40" height="18" rx="6"/>
+    <rect x="524" y="682" width="40" height="18" rx="6"/>
+    <rect x="573" y="682" width="40" height="18" rx="6"/>
+
+    <rect x="279" y="712" width="40" height="18" rx="6"/>
+    <rect x="328" y="712" width="40" height="18" rx="6"/>
+    <rect x="377" y="712" width="40" height="18" rx="6"/>
+    <rect x="426" y="712" width="40" height="18" rx="6"/>
+    <rect x="475" y="712" width="40" height="18" rx="6"/>
+    <rect x="524" y="712" width="40" height="18" rx="6"/>
+    <rect x="573" y="712" width="40" height="18" rx="6"/>
+
+    <rect x="279" y="742" width="40" height="18" rx="6"/>
+    <rect x="328" y="742" width="40" height="18" rx="6"/>
+    <rect x="377" y="742" width="40" height="18" rx="6"/>
+    <rect x="426" y="742" width="40" height="18" rx="6"/>
+    <rect x="475" y="742" width="40" height="18" rx="6"/>
+    <rect x="524" y="742" width="40" height="18" rx="6"/>
+    <rect x="573" y="742" width="40" height="18" rx="6"/>
+
+    <rect x="279" y="772" width="334" height="18" rx="6"/>
+  </g>
+
+  <!-- Мышь -->
+  <rect x="690" y="620" width="110" height="180" rx="55" fill="#ffffff"/>
+  <g fill="url(#bg)">
+    <rect x="735" y="648" width="20" height="34" rx="10"/>
+    <rect x="690" y="700" width="110" height="8"/>
+  </g>
+</svg>

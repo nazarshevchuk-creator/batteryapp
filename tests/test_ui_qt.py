@@ -1,0 +1,108 @@
+"""Проверки Qt-интерфейса: чистые функции и сборка окна без дисплея."""
+
+from __future__ import annotations
+
+import os
+import time
+import unittest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+os.environ.pop("QT_STYLE_OVERRIDE", None)
+
+try:
+    from PySide6.QtWidgets import QApplication
+
+    from batteryapp import ui_qt
+except ImportError:  # PySide6 не установлен — тесты UI пропускаются
+    ui_qt = None
+
+
+@unittest.skipIf(ui_qt is None, "PySide6 не установлен")
+class UiLogicTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_chip_state(self):
+        self.assertEqual(ui_qt.chip_state({"level": 80, "online": True})[1], "online")
+        self.assertEqual(ui_qt.chip_state({"level": 80, "online": False})[1], "offline")
+        self.assertEqual(
+            ui_qt.chip_state({"level": 80, "online": True, "charging": True})[1],
+            "charging",
+        )
+        self.assertEqual(ui_qt.chip_state({"level": None, "online": False})[1], "muted")
+
+    def test_gauge_colors(self):
+        self.assertEqual(ui_qt.gauge_color(10, False, True).name(), "#e01c24")
+        self.assertEqual(ui_qt.gauge_color(30, False, True).name(), "#f5a623")
+        self.assertEqual(ui_qt.gauge_color(80, False, True).name(), "#2fc27d")
+        self.assertEqual(ui_qt.gauge_color(80, True, True).name(), "#6b6fff")
+        self.assertEqual(ui_qt.gauge_color(80, False, False).name(), "#8a8a8a")
+
+    def test_compute_stats(self):
+        now = time.time()
+        samples = [
+            {"t": now - 1800, "l": 80, "o": 1},
+            {"t": now - 900, "l": 76, "o": 1},
+            {"t": now - 60, "l": 74, "o": 1},
+        ]
+        stats = ui_qt.compute_stats(samples, 3600)
+        self.assertIsNotNone(stats)
+        self.assertEqual(stats["first"], 80)
+        self.assertEqual(stats["last"], 74)
+        self.assertEqual(stats["min"], 74)
+        self.assertEqual(stats["max"], 80)
+        self.assertEqual(stats["count"], 3)
+
+    def test_window_builds_cards(self):
+        class FakeMonitor:
+            history = None
+
+            def snapshot(self):
+                return {
+                    "mouse": {
+                        "key": "mouse",
+                        "name": "Мышь",
+                        "kind": "mouse",
+                        "model": "Attack Shark X11",
+                        "level": 42,
+                        "charging": False,
+                        "online": True,
+                        "status": "",
+                        "updated": time.time(),
+                    },
+                    "keyboard": {
+                        "key": "keyboard",
+                        "name": "Клавиатура",
+                        "kind": "keyboard",
+                        "model": "Attack Shark K86",
+                        "level": 88,
+                        "charging": True,
+                        "online": True,
+                        "status": "по кабелю",
+                        "updated": time.time(),
+                    },
+                }
+
+            def tick(self):
+                pass
+
+            def scan_sources(self):
+                pass
+
+            def stop(self):
+                pass
+
+        window = ui_qt.MainWindow(FakeMonitor())
+        window.show()
+        self.app.processEvents()
+        self.assertEqual(set(window.cards), {"mouse", "keyboard"})
+        self.assertEqual(window.cards["mouse"].chip.text(), "●  в сети")
+        self.assertEqual(window.cards["keyboard"].chip.text(), "●  заряжается")
+        window.grab()
+        window.hide()
+        window.deleteLater()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

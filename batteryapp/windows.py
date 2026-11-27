@@ -1,0 +1,674 @@
+"""Windows-бэкенд: HID-донглы, Bluetooth и стандартные HID-батареи.
+
+Читаем только то, что можно читать безопасно:
+
+* мышь Xenta/Attack Shark (1d57:fa60) — пассивные input-репорты;
+* клавиатура Rongyuan (3151:*) — read-only feature report 0xF7;
+* Bluetooth-устройства — свойство PnP ``Bluetooth Battery`` через PowerShell;
+* HID-устройства со стандартной battery-коллекцией — best-effort.
+
+Аудиоустройства (включая G435) отфильтровываются до открытия.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import subprocess
+import sys
+import threading
+import time
+
+try:
+    import hid  # type: ignore[import-not-found]
+except ImportError:  # на Linux модуль нужен только для тестов
+    hid = None  # type: ignore[assignment]
+
+from .core import (
+    MOUSE_MODELS,
+    DeviceState,
+    HistoryStore,
+    HidrawInfo,
+    KbReading,
+    Notifier,
+    decide_keyboard_state,
+    load_last_known,
+    parse_mouse_frame,
+    save_last_known,
+)
+from .sources import classify_kind, is_audio, make_state, merge_states
+
+MOUSE_VID = 0x1D57
+MOUSE_PID = 0xFA60
+KEYBOARD_VID = 0x3151
+WIRED_KEYBOARD_PIDS = {0x4015, 0x5002}
+AUDIO_IDS = {(0x046D, 0x0ACB)}  # Logitech G435 — не открывать
+
+BLUETOOTH_BATTERY_KEY = "{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2"
+
+POWERSHELL_SCRIPT = r"""
+$ErrorActionPreference = "SilentlyContinue"
+$items = @()
+Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -like 'BTHENUM*' } | ForEach-Object {
+    $prop = Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName '""" + BLUETOOTH_BATTERY_KEY + r"""'
+    if ($prop -and $null -ne $prop.Data -and "$($prop.Data)" -match '^\d+$') {
+        $items += [pscustomobject]@{
+            name = $_.FriendlyName
+            instance = $_.InstanceId
+            battery = [int]$prop.Data
+        }
+    }
+}
+if ($items.Count -gt 0) { $items | ConvertTo-Json -Compress }
+"""
+
+
+def _no_window_flag() -> int:
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def _short_hash(text: str) -> str:
+    return hashlib.sha1(text.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def _device_key(prefix: str, info: dict) -> str:
+    serial = info.get("serial_number") or ""
+    path = info.get("path") or ""
+    raw = serial or path.decode("utf-8", "replace") if isinstance(path, bytes) else serial or str(path)
+    return f"{prefix}:{info.get('vendor_id', 0):04x}:{info.get('product_id', 0):04x}:{_short_hash(raw)}"
+
+
+# ---------------------------------------------------------------------------
+# Мышь Attack Shark / Xenta
+# ---------------------------------------------------------------------------
+
+class WindowsMouseReader:
+    SILENT_AFTER = 15.0
+
+    def __init__(self, debug: bool = False):
+        self.debug = debug
+        self._lock = threading.Lock()
+        self._state = DeviceState(
+            key="mouse", name="Мышь", kind="mouse", status="поиск донгла…"
+        )
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._last_frame = 0.0
+        self._last_candidate: int | None = None
+        self._candidate_count = 0
+        last = load_last_known().get("mouse")
+        self._last_level = last if isinstance(last, int) and 1 <= last <= 100 else None
+        self._stable = self._last_level
+        self._code: int | None = None
+
+    def start(self) -> None:
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(
+            target=self._run, name="win-mouse-battery", daemon=True
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=2)
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return self._state.as_dict()
+
+    def _set(self, **kwargs) -> None:
+        with self._lock:
+            for key, value in kwargs.items():
+                setattr(self._state, key, value)
+            self._state.updated = time.time()
+
+    def _candidates(self) -> list[dict]:
+        if hid is None:
+            return []
+        try:
+            devices = hid.enumerate(MOUSE_VID, MOUSE_PID)
+        except Exception:  # noqa: BLE001
+            return []
+        # Сначала интерфейс статуса (usage page 0x000A), потом остальные.
+        devices.sort(
+            key=lambda d: (
+                0 if d.get("usage_page") == 0x000A else 1,
+                d.get("interface_number", 0),
+            )
+        )
+        return devices
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            devices = self._candidates()
+            if not devices:
+                self._set(
+                    online=False,
+                    level=self._last_level,
+                    charging=False,
+                    status="донгл мыши не найден",
+                )
+                self._stop.wait(5)
+                continue
+
+            opened = False
+            for info in devices:
+                if self._stop.is_set():
+                    break
+                path = info.get("path")
+                if not path:
+                    continue
+                try:
+                    dev = hid.device()
+                    dev.open_path(path)
+                    dev.set_nonblocking(0)
+                except Exception:  # noqa: BLE001
+                    continue
+
+                opened = True
+                if self.debug:
+                    print(f"[win-mouse] слушаю {info.get('product_string')} {path}", flush=True)
+                got_frame = False
+                deadline = time.monotonic() + 6.0
+                try:
+                    while not self._stop.is_set():
+                        if not got_frame and time.monotonic() > deadline:
+                            # Это не тот интерфейс — пробуем следующий.
+                            break
+                        try:
+                            data = dev.read(64, 1000)
+                        except Exception:  # noqa: BLE001
+                            break
+                        if data:
+                            before = self._last_frame
+                            self._handle(bytes(data))
+                            if self._last_frame != before:
+                                got_frame = True
+                        elif (
+                            self._last_frame
+                            and time.monotonic() - self._last_frame > self.SILENT_AFTER
+                        ):
+                            self._set(online=False, status="не в сети (спит?)")
+                finally:
+                    try:
+                        dev.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                if got_frame:
+                    break
+            if not opened:
+                self._set(online=False, status="не удалось открыть донгл мыши")
+                self._stop.wait(5)
+            elif not self._last_frame:
+                self._set(online=False, status="донгл найден, но заряд не приходит")
+                self._stop.wait(5)
+            else:
+                self._stop.wait(5)
+
+    def _handle(self, data: bytes) -> None:
+        parsed = parse_mouse_frame(data)
+        if parsed is None:
+            return
+        code, level, charging, status = parsed
+        self._last_frame = time.monotonic()
+        if self.debug:
+            print(
+                f"[win-mouse] кадр {data[:8].hex(' ')} -> код={code:#04x} "
+                f"level={level} charging={charging}",
+                flush=True,
+            )
+
+        if code != self._code:
+            self._code = code
+            self._set(model=MOUSE_MODELS.get(code))
+
+        if charging:
+            self._set(online=True, charging=True, level=self._stable, status="заряжается")
+            return
+        if level is None:
+            self._set(
+                online=True,
+                charging=False,
+                level=self._stable,
+                status=status or "нет данных",
+            )
+            return
+
+        if level == self._last_candidate:
+            self._candidate_count += 1
+        else:
+            self._last_candidate = level
+            self._candidate_count = 1
+
+        if self._candidate_count >= 2:
+            self._stable = level
+            self._last_level = level
+            save_last_known("mouse", level)
+            self._set(online=True, charging=False, level=level, status="")
+        else:
+            self._set(
+                online=True,
+                charging=False,
+                level=self._stable,
+                status="подключение…",
+            )
+
+
+# ---------------------------------------------------------------------------
+# Клавиатура Rongyuan
+# ---------------------------------------------------------------------------
+
+class WindowsKeyboardReader:
+    def __init__(self, debug: bool = False):
+        self.debug = debug
+        self._lock = threading.Lock()
+        self._state = DeviceState(
+            key="keyboard", name="Клавиатура", kind="keyboard", status="поиск…"
+        )
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        last = load_last_known().get("keyboard")
+        self._last_level = last if isinstance(last, int) and 1 <= last <= 100 else None
+
+    def start(self) -> None:
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(
+            target=self._run, name="win-keyboard-battery", daemon=True
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=2)
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return self._state.as_dict()
+
+    def _set(self, **kwargs) -> None:
+        with self._lock:
+            for key, value in kwargs.items():
+                setattr(self._state, key, value)
+            self._state.updated = time.time()
+
+    def _devices(self) -> list[dict]:
+        if hid is None:
+            return []
+        try:
+            devices = hid.enumerate(KEYBOARD_VID)
+        except Exception:  # noqa: BLE001
+            return []
+        # Vendor-коллекция Rongyuan: usage page 0xFFFF, usage 2.
+        preferred = [
+            d for d in devices
+            if d.get("usage_page") == 0xFFFF and d.get("usage") == 0x0002
+        ]
+        if preferred:
+            return preferred
+        # Если дескриптор не отдал usage, разрешаем только явные клавиатуры,
+        # чтобы не отправлять vendor-запрос в наушники или другое устройство.
+        return [
+            d for d in devices
+            if "keyboard" in str(d.get("product_string") or "").lower()
+            and not is_audio(str(d.get("product_string") or ""))
+        ]
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            devices = self._devices()
+            wired = any(
+                d.get("product_id") in WIRED_KEYBOARD_PIDS for d in devices
+            )
+            if not devices:
+                self._set(
+                    online=False,
+                    level=self._last_level,
+                    charging=False,
+                    status="клавиатура не найдена",
+                )
+                self._stop.wait(10)
+                continue
+
+            readings: list[KbReading] = []
+            error: str | None = None
+            for info in devices:
+                try:
+                    readings.append(self._query(info))
+                except Exception as exc:  # noqa: BLE001
+                    error = f"ошибка чтения: {exc}"
+
+            decision = decide_keyboard_state(
+                readings, wired, self._last_level, error
+            )
+            if decision.level is not None and decision.level != self._last_level:
+                self._last_level = decision.level
+                save_last_known("keyboard", decision.level)
+
+            self._set(
+                online=decision.online,
+                level=decision.level,
+                charging=decision.charging,
+                status=decision.status,
+            )
+            if decision.model:
+                self._set(model=decision.model)
+            self._stop.wait(decision.wait)
+
+    def _query(self, info: dict) -> KbReading:
+        dev = hid.device()
+        dev.open_path(info["path"])
+        try:
+            command = bytes([0x00, 0xF7] + [0] * 62)
+            dev.send_feature_report(command)
+            time.sleep(0.05)
+            reply = bytes(dev.get_feature_report(0x00, 65))
+        finally:
+            try:
+                dev.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+        if self.debug:
+            print(
+                f"[win-keyboard] {info.get('product_string')}: {reply[:10].hex(' ')}",
+                flush=True,
+            )
+
+        if len(reply) < 5:
+            return KbReading(self._info(info), None, False, "короткий ответ клавиатуры")
+        if len(reply) == 64:
+            reply = b"\x00" + reply
+
+        if reply[1] == 0x8F:
+            return KbReading(
+                self._info(info), None, True, "нет данных (клавиатура не отдаёт заряд)"
+            )
+        if reply[1] not in (0, 1):
+            return KbReading(self._info(info), None, False, "неизвестный ответ клавиатуры")
+
+        level = reply[2]
+        offline = reply[4]
+        if 1 <= level <= 100:
+            return KbReading(self._info(info), level, offline == 0, "")
+        if offline == 0:
+            return KbReading(self._info(info), None, True, "уровень ещё не получен")
+        return KbReading(self._info(info), None, False, "не в сети")
+
+    @staticmethod
+    def _info(info: dict) -> HidrawInfo:
+        return HidrawInfo(
+            path=str(info.get("path")),
+            vid=int(info.get("vendor_id") or 0),
+            pid=int(info.get("product_id") or 0),
+            name=str(info.get("product_string") or ""),
+            descriptor=b"",
+        )
+
+
+# ---------------------------------------------------------------------------
+# Bluetooth через PnP-свойство Windows
+# ---------------------------------------------------------------------------
+
+class WindowsBluetoothSource:
+    name = "windows-bluetooth"
+
+    def poll(self) -> list[dict]:
+        if sys.platform != "win32":
+            return []
+        try:
+            completed = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    POWERSHELL_SCRIPT,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                creationflags=_no_window_flag(),
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return []
+        raw = completed.stdout.strip()
+        if not raw:
+            return []
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return []
+        if isinstance(data, dict):
+            data = [data]
+
+        result: list[dict] = []
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            level = item.get("battery")
+            name = item.get("name") or ""
+            instance = item.get("instance") or ""
+            if not isinstance(level, int) or not 0 <= level <= 100:
+                continue
+            kind = classify_kind(name, instance)
+            if kind not in ("mouse", "keyboard"):
+                continue
+            if is_audio(name):
+                continue
+            result.append(
+                make_state(
+                    key="winbt:" + _short_hash(instance or name),
+                    kind=kind,
+                    model=name or instance,
+                    level=level,
+                    charging=False,
+                    online=True,
+                    status="",
+                    source=self.name,
+                    native=instance,
+                )
+            )
+        return result
+
+
+# ---------------------------------------------------------------------------
+# Стандартная HID-батарея (best-effort)
+# ---------------------------------------------------------------------------
+
+class WindowsHidBatterySource:
+    name = "windows-hid"
+
+    def poll(self) -> list[dict]:
+        if hid is None or sys.platform != "win32":
+            return []
+        try:
+            devices = hid.enumerate()
+        except Exception:  # noqa: BLE001
+            return []
+
+        result: list[dict] = []
+        for info in devices:
+            vid = int(info.get("vendor_id") or 0)
+            pid = int(info.get("product_id") or 0)
+            if (vid, pid) in AUDIO_IDS:
+                continue
+            if vid == MOUSE_VID and pid == MOUSE_PID:
+                continue
+            if vid == KEYBOARD_VID:
+                continue
+            product = str(info.get("product_string") or "")
+            manufacturer = str(info.get("manufacturer_string") or "")
+            if is_audio(product, manufacturer):
+                continue
+            usage_page = info.get("usage_page")
+            usage = info.get("usage")
+            is_battery = (usage_page == 0x0084 and usage == 0x0008) or (
+                usage_page == 0x0006 and usage == 0x0020
+            )
+            if not is_battery:
+                continue
+            kind = classify_kind(product, manufacturer)
+            if kind not in ("mouse", "keyboard"):
+                continue
+
+            path = info.get("path")
+            if not path:
+                continue
+            try:
+                dev = hid.device()
+                dev.open_path(path)
+                try:
+                    report = bytes(dev.get_feature_report(0x01, 64))
+                finally:
+                    try:
+                        dev.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+            except Exception:  # noqa: BLE001
+                continue
+
+            level = None
+            if len(report) >= 3 and 1 <= report[2] <= 100:
+                level = report[2]
+            else:
+                for byte in report[1:6]:
+                    if 1 <= byte <= 100:
+                        level = byte
+                        break
+            if level is None:
+                continue
+
+            result.append(
+                make_state(
+                    key=_device_key("winhid", info),
+                    kind=kind,
+                    model=product or manufacturer,
+                    level=level,
+                    charging=False,
+                    online=True,
+                    status="",
+                    source=self.name,
+                    native=str(path),
+                )
+            )
+        return result
+
+
+# ---------------------------------------------------------------------------
+# Монитор Windows
+# ---------------------------------------------------------------------------
+
+class WindowsMonitor:
+    EXTERNAL_SCAN_INTERVAL = 20.0
+    EXTERNAL_KEEP = 3600.0
+
+    def __init__(self, debug: bool = False, notify: bool = True, history: bool = True):
+        self.mouse = WindowsMouseReader(debug=debug)
+        self.keyboard = WindowsKeyboardReader(debug=debug)
+        self.notifier = Notifier() if notify else None
+        self.history = HistoryStore() if history else None
+        self.sources = [WindowsBluetoothSource(), WindowsHidBatterySource()]
+        self._external: dict[str, dict] = {}
+        self._external_seen: dict[str, float] = {}
+        self._external_lock = threading.Lock()
+        self._scan_lock = threading.Lock()
+        self._scan_stop = threading.Event()
+        self._scan_thread: threading.Thread | None = None
+        self._last_known = load_last_known()
+
+    def start(self) -> None:
+        self.mouse.start()
+        self.keyboard.start()
+        if self._scan_thread and self._scan_thread.is_alive():
+            return
+        self._scan_stop.clear()
+        self._scan_thread = threading.Thread(
+            target=self._scan_loop, name="win-battery-sources", daemon=True
+        )
+        self._scan_thread.start()
+
+    def stop(self) -> None:
+        self.mouse.stop()
+        self.keyboard.stop()
+        self._scan_stop.set()
+        if self._scan_thread:
+            self._scan_thread.join(timeout=5)
+        if self.history is not None:
+            self.history.save()
+
+    def _scan_loop(self) -> None:
+        while not self._scan_stop.is_set():
+            try:
+                self.scan_sources()
+            except Exception as exc:  # noqa: BLE001
+                if self.mouse.debug:
+                    print(f"[win-sources] ошибка: {exc}", flush=True)
+            self._scan_stop.wait(self.EXTERNAL_SCAN_INTERVAL)
+
+    def scan_sources(self) -> None:
+        with self._scan_lock:
+            self._scan_sources()
+
+    def _scan_sources(self) -> None:
+        states: list[dict] = []
+        for source in self.sources:
+            try:
+                states.extend(source.poll())
+            except Exception:  # noqa: BLE001
+                continue
+
+        found = merge_states(states)
+        now = time.time()
+        for key, state in found.items():
+            level = state.get("level")
+            if level is None:
+                last = self._last_known.get(key)
+                if isinstance(last, int) and 1 <= last <= 100:
+                    state["level"] = last
+            elif isinstance(level, int):
+                self._last_known[key] = level
+                save_last_known(key, level)
+
+        with self._external_lock:
+            for key, state in found.items():
+                self._external[key] = state
+                self._external_seen[key] = now
+            for key in list(self._external):
+                if key in found:
+                    continue
+                if now - self._external_seen.get(key, now) > self.EXTERNAL_KEEP:
+                    del self._external[key]
+                    self._external_seen.pop(key, None)
+                    continue
+                stale = dict(self._external[key])
+                stale["online"] = False
+                stale["charging"] = False
+                stale["status"] = "не найдено"
+                stale["updated"] = now
+                self._external[key] = stale
+
+    def snapshot(self) -> dict:
+        snap = {"mouse": self.mouse.snapshot(), "keyboard": self.keyboard.snapshot()}
+        with self._external_lock:
+            for key, state in self._external.items():
+                snap[key] = dict(state)
+        return snap
+
+    def tick(self) -> None:
+        for state in self.snapshot().values():
+            if self.history is not None:
+                self.history.record(state)
+            if self.notifier:
+                self.notifier.check(state)
+
+    def tick_notifications(self) -> None:
+        self.tick()

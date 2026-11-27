@@ -1,0 +1,5 @@
+# Мышь Xenta / Attack Shark 2.4G (1d57:fa60): доступ к status-коллекции.
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1d57", ATTRS{idProduct}=="fa60", TAG+="uaccess"
+
+# Клавиатуры и 2.4G-ресиверы Rongyuan (3151:*).
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3151", TAG+="uaccess"

@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "volt-battery"
+version = "0.3.0"
+description = "Заряд беспроводных мышей и клавиатур: Linux и Windows"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "mazik23" }]
+keywords = ["battery", "mouse", "keyboard", "bluetooth", "hid", "linux", "windows"]
+classifiers = [
+    "Environment :: X11 Applications :: Qt",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Topic :: Utilities",
+]
+dependencies = ["PySide6>=6.6"]
+
+[project.optional-dependencies]
+windows = ["hidapi>=0.14", "winotify>=1.1"]
+dev = ["pyinstaller>=6.6", "pillow>=10"]
+
+[project.scripts]
+volt = "batteryapp.__main__:main"
+
+[project.gui-scripts]
+volt-gui = "batteryapp.__main__:main"
+
+[project.urls]
+Homepage = "https://github.com/mazik23/batteryapp"
+
+[tool.setuptools]
+packages = ["batteryapp"]
+
+[tool.setuptools.package-data]
+batteryapp = ["assets/*"]
