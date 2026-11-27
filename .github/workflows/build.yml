@@ -85,7 +85,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: windows
-          path: dist/Volt-windows-x86_64.zip
+          path: |
+            dist/Volt.exe
+            dist/Volt-windows-x86_64.zip
           if-no-files-found: error
 
   release:
@@ -103,5 +105,6 @@ jobs:
           files: |
             artifacts/*.deb
             artifacts/*.tar.gz
+            artifacts/*.exe
             artifacts/*.zip
           generate_release_notes: true
