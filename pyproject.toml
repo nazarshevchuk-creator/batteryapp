@@ -31,7 +31,7 @@ volt = "batteryapp.__main__:main"
 volt-gui = "batteryapp.__main__:main"
 
 [project.urls]
-Homepage = "https://github.com/mazik23/batteryapp"
+Homepage = "https://github.com/nazarshevchuk-creator/batteryapp"
 
 [tool.setuptools]
 packages = ["batteryapp"]

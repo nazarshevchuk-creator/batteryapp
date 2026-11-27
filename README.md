@@ -68,7 +68,7 @@ Volt берёт заряд с донгла и помечает клавиату�
 Bluetooth-устройств — запущенный BlueZ, для запасного варианта — UPower.
 
 ```sh
-git clone https://github.com/mazik23/batteryapp.git
+git clone https://github.com/nazarshevchuk-creator/batteryapp.git
 cd batteryapp
 ./install.sh
 ```
@@ -110,7 +110,7 @@ spawn-at-startup "/home/<user>/batteryapp/run.sh" "--hidden"
 Нужны Python 3.10+ и pip:
 
 ```powershell
-git clone https://github.com/mazik23/batteryapp.git
+git clone https://github.com/nazarshevchuk-creator/batteryapp.git
 cd batteryapp
 py -m venv .venv
 .venv\Scripts\pip install -r requirements.txt

@@ -39,7 +39,7 @@ Version: $VERSION
 Section: utils
 Priority: optional
 Architecture: $ARCH
-Maintainer: mazik23 <mazik23@users.noreply.github.com>
+Maintainer: mazik23 <nazarshevchuk-creator@users.noreply.github.com>
 Depends: libnotify-bin
 Recommends: upower, bluez
 Description: Заряд беспроводных мышей и клавиатур
