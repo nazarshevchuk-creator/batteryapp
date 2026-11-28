@@ -30,6 +30,10 @@ class UiLogicTests(unittest.TestCase):
             ui_qt.chip_state({"level": 80, "online": True, "charging": True})[1],
             "charging",
         )
+        self.assertEqual(
+            ui_qt.chip_state({"level": 100, "online": True, "status": "заряжена"}),
+            ("✓  Заряжено", "charged"),
+        )
         self.assertEqual(ui_qt.chip_state({"level": None, "online": False})[1], "muted")
 
     def test_gauge_colors(self):
@@ -137,7 +141,7 @@ class UiLogicTests(unittest.TestCase):
         self.app.processEvents()
         self.assertEqual(set(window.cards), {"mouse", "keyboard"})
         self.assertEqual(window.cards["mouse"].chip.text(), "●  в сети")
-        self.assertEqual(window.cards["keyboard"].chip.text(), "●  заряжается")
+        self.assertEqual(window.cards["keyboard"].chip.text(), "⚡  На зарядке")
         window.grab()
         window.hide()
         window.deleteLater()

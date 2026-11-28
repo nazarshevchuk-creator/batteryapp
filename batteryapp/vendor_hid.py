@@ -942,8 +942,8 @@ class VendorHidSource:
     """
 
     name = "vendor-hid"
-    MIN_INTERVAL = 5.0
-    OFFLINE_CONFIRMATION = 5.0
+    MIN_INTERVAL = 1.5
+    OFFLINE_CONFIRMATION = 2.0
 
     def __init__(self, debug: bool = False):
         self.debug = debug

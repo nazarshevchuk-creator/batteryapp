@@ -26,7 +26,6 @@ from PySide6.QtGui import (
     QPainterPath,
     QPalette,
     QPen,
-    QPixmap,
 )
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
@@ -101,7 +100,8 @@ QFrame#card:hover {
     border-color: #3a3a3a;
 }
 QFrame#card[charging="true"] {
-    border-color: #6b6fff;
+    background-color: #222237;
+    border: 2px solid #6b6fff;
 }
 QFrame#card[low="true"] {
     border-color: #e01c24;
@@ -139,6 +139,13 @@ QLabel#chip[state="offline"] {
 }
 QLabel#chip[state="charging"] {
     color: #8f92ff;
+    font-size: 14px;
+    font-weight: 700;
+}
+QLabel#chip[state="charged"] {
+    color: #2fc27d;
+    font-size: 14px;
+    font-weight: 700;
 }
 QLabel#chip[state="muted"] {
     color: #8a8a8a;
@@ -274,8 +281,11 @@ def chip_state(state: dict) -> tuple[str, str]:
     level = state.get("level")
     charging = bool(state.get("charging"))
     online = bool(state.get("online"))
+    status = str(state.get("status") or "").lower()
     if charging:
-        return "●  заряжается", "charging"
+        return "⚡  На зарядке", "charging"
+    if status in ("заряжено", "заряжена", "полностью заряжено", "полностью заряжена"):
+        return "✓  Заряжено", "charged"
     if online:
         return "●  в сети", "online"
     if level is not None:
@@ -1003,17 +1013,6 @@ class MainWindow(QMainWindow):
 
         top = QHBoxLayout()
         top.setSpacing(14)
-        icon_label = QLabel()
-        pixmap = QPixmap(icon_path())
-        if not pixmap.isNull():
-            icon_label.setPixmap(
-                pixmap.scaled(
-                    56, 56, Qt.KeepAspectRatio, Qt.SmoothTransformation
-                )
-            )
-        icon_label.setFixedSize(56, 56)
-        top.addWidget(icon_label, 0, Qt.AlignTop)
-
         title_box = QVBoxLayout()
         title_box.setSpacing(1)
         hero_title = QLabel(APP_NAME)

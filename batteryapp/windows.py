@@ -601,10 +601,10 @@ class WindowsHidBatterySource:
 # ---------------------------------------------------------------------------
 
 class WindowsMonitor:
-    EXTERNAL_SCAN_INTERVAL = 5.0
+    EXTERNAL_SCAN_INTERVAL = 2.0
     AUXILIARY_SCAN_INTERVAL = 30.0
     EXTERNAL_OFFLINE_GRACE = 20.0
-    MOUSE_OFFLINE_GRACE = 10.0
+    MOUSE_OFFLINE_GRACE = 4.0
     KEYBOARD_OFFLINE_GRACE = 30.0
     EXTERNAL_KEEP = 3600.0
 
