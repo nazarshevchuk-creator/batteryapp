@@ -407,7 +407,7 @@ def parse_compx_battery(frame: bytes) -> Reading | None:
 
 
 def parse_xctech_battery(frame: bytes) -> Reading | None:
-    """Parse the 32-byte 0x10 reply, with or without HID report-ID zero."""
+    """Parse the 32-byte 0x10 reply, including responses with no model ID."""
     if len(frame) == 33 and frame[0] == 0:
         frame = frame[1:]
     if (
@@ -418,13 +418,17 @@ def parse_xctech_battery(frame: bytes) -> Reading | None:
     ):
         return None
     device_id = frame[4:8]
-    if (
-        not 0x41 <= device_id[0] <= 0x5A
-        or any(
-            not (0x41 <= byte <= 0x5A or 0x30 <= byte <= 0x39)
+    if device_id == bytes(4):
+        model = "2.4G mouse"
+    elif (
+        0x41 <= device_id[0] <= 0x5A
+        and all(
+            0x41 <= byte <= 0x5A or 0x30 <= byte <= 0x39
             for byte in device_id[1:]
         )
     ):
+        model = f"2.4G mouse {device_id.decode('ascii')}"
+    else:
         return None
     level = frame[13]
     if not 1 <= level <= 100:
@@ -435,7 +439,7 @@ def parse_xctech_battery(frame: bytes) -> Reading | None:
         charging=charging,
         status="заряжается" if charging else "",
         protocol="xctech-0x10",
-        model=f"2.4G mouse {device_id.decode('ascii')}",
+        model=model,
     )
 
 
