@@ -1,4 +1,4 @@
-"""Тесты vendor-протоколов MCHOSE и AJAZZ (без реального железа)."""
+"""Regression tests for captured wireless-receiver HID reports."""
 
 from __future__ import annotations
 
@@ -29,18 +29,25 @@ def _native11_frame(level: int, charge: int = 0, flags: int = 0x01) -> bytes:
     return b"\x11" + bytes(byte ^ 0xFF for byte in payload)
 
 
-def _compx_frame(level: int, state: int = 0x01) -> bytes:
-    frame = bytearray(20)
-    frame[:7] = bytes([0x13, 0x4A, 0x01, 0x00, 0x02, level, state])
-    frame[19] = sum(frame[:19]) & 0xFF
-    return bytes(frame)
+COMPX_CAPTURED_REPLY = bytes.fromhex("134A0100026101000000000000000000000000C2")
+COMPX_CAPTURED_CHARGING_REPLY = bytes.fromhex(
+    "134A0100026410000000000000000000000000D4"
+)
+INPHIC_CAPTURED_REPLY = bytes.fromhex(
+    "001000010B4A3331358501150100560100000000000000000000000000000000D6"
+)
 
 
-def _xctech_frame(level: int, device_id: bytes = b"M220") -> bytes:
+def _xctech_frame(
+    level: int, device_id: bytes = b"M220", charging: bool = False
+) -> bytes:
     frame = bytearray(33)
     frame[:5] = b"\x00\x10\x00\x01\x0b"
     frame[5:9] = device_id
+    frame[9:13] = bytes([0x85, 0x01, 0x15, 0x01])
+    frame[13] = int(charging)
     frame[14] = level
+    frame[15] = 0x01
     return bytes(frame)
 
 
@@ -200,30 +207,56 @@ class AjazzParserTests(unittest.TestCase):
 
 
 class SharedReceiverParserTests(unittest.TestCase):
-    def test_compx_battery_reply(self):
-        reading = vendor_hid.parse_compx_battery(_compx_frame(64))
+    def test_compx_parses_captured_reply(self):
+        reading = vendor_hid.parse_compx_battery(COMPX_CAPTURED_REPLY)
         self.assertIsNotNone(reading)
-        self.assertEqual(reading.level, 64)
+        self.assertEqual(reading.level, 97)
         self.assertFalse(reading.charging)
 
     def test_compx_charging_does_not_report_fake_full_level(self):
-        reading = vendor_hid.parse_compx_battery(_compx_frame(100, 0x10))
+        reading = vendor_hid.parse_compx_battery(COMPX_CAPTURED_CHARGING_REPLY)
         self.assertIsNotNone(reading)
         self.assertIsNone(reading.level)
         self.assertTrue(reading.charging)
 
+    def test_compx_masks_reply_command_high_bit(self):
+        frame = bytearray(COMPX_CAPTURED_REPLY)
+        frame[1] |= 0x80
+        frame[19] = sum(frame[:19]) & 0xFF
+        reading = vendor_hid.parse_compx_battery(bytes(frame))
+        self.assertIsNotNone(reading)
+        self.assertEqual(reading.level, 97)
+
     def test_compx_rejects_bad_checksum(self):
-        frame = bytearray(_compx_frame(64))
+        frame = bytearray(COMPX_CAPTURED_REPLY)
         frame[19] ^= 0xFF
         self.assertIsNone(vendor_hid.parse_compx_battery(bytes(frame)))
 
-    def test_xctech_battery_reply(self):
-        reading = vendor_hid.parse_xctech_battery(_xctech_frame(75))
+    def test_compx_ignores_unrelated_13_frame(self):
+        frame = bytearray(COMPX_CAPTURED_REPLY)
+        frame[1] = 0x0A
+        frame[19] = sum(frame[:19]) & 0xFF
+        self.assertIsNone(vendor_hid.parse_compx_battery(bytes(frame)))
+
+    def test_receiver33_parses_captured_reply(self):
+        reading = vendor_hid.parse_xctech_battery(INPHIC_CAPTURED_REPLY)
+        self.assertIsNotNone(reading)
+        self.assertEqual(reading.level, 86)
+        self.assertFalse(reading.charging)
+        self.assertEqual(reading.model, "2.4G mouse J315")
+
+    def test_receiver33_keeps_level_while_charging(self):
+        reading = vendor_hid.parse_xctech_battery(_xctech_frame(75, charging=True))
         self.assertIsNotNone(reading)
         self.assertEqual(reading.level, 75)
-        self.assertEqual(reading.model, "2.4G mouse M220")
+        self.assertTrue(reading.charging)
 
-    def test_xctech_rejects_unknown_frame(self):
+    def test_receiver33_rejects_invalid_online_state(self):
+        frame = bytearray(_xctech_frame(75))
+        frame[15] = 0
+        self.assertIsNone(vendor_hid.parse_xctech_battery(bytes(frame)))
+
+    def test_receiver33_rejects_unknown_frame(self):
         self.assertIsNone(vendor_hid.parse_xctech_battery(bytes(33)))
 
 
@@ -435,16 +468,16 @@ class VendorSourceTests(unittest.TestCase):
                 "usage": 0x0006,
             },
         ]
-        fake = _FakeHid(infos, b"", opened, _compx_frame(64))
+        fake = _FakeHid(infos, b"", opened, COMPX_CAPTURED_REPLY)
         source = vendor_hid.VendorHidSource()
         with mock.patch.object(vendor_hid, "hid", fake):
             states = source.poll()
 
         self.assertEqual(len(states), 1)
-        self.assertEqual(states[0]["level"], 64)
+        self.assertEqual(states[0]["level"], 97)
         self.assertEqual(opened, [b"compx-keyboard"])
 
-    def test_reads_xctech_only_from_mouse_interface(self):
+    def test_receiver33_uses_reported_interface_2_not_mouse_collection(self):
         opened: list[str] = []
         infos = [
             {
@@ -462,20 +495,75 @@ class VendorSourceTests(unittest.TestCase):
                 "product_id": 0x5C2F,
                 "product_string": "Wireless-Receiver",
                 "manufacturer_string": "XCTECH",
+                "path": b"xctech-report-interface",
+                "interface_number": 2,
+                "usage_page": 0x0001,
+                "usage": 0x0000,
+            },
+            {
+                "vendor_id": 0x249A,
+                "product_id": 0x5C2F,
+                "product_string": "Wireless-Receiver",
+                "manufacturer_string": "XCTECH",
                 "path": b"xctech-mouse",
                 "interface_number": 0,
                 "usage_page": 0x0001,
                 "usage": 0x0002,
             },
         ]
-        fake = _FakeHid(infos, b"", opened, _xctech_frame(75))
+        fake = _FakeHid(infos, b"", opened, INPHIC_CAPTURED_REPLY)
         source = vendor_hid.VendorHidSource()
         with mock.patch.object(vendor_hid, "hid", fake):
             states = source.poll()
 
         self.assertEqual(len(states), 1)
-        self.assertEqual(states[0]["level"], 75)
-        self.assertEqual(opened, [b"xctech-mouse"])
+        self.assertEqual(states[0]["level"], 86)
+        self.assertEqual(states[0]["model"], "2.4G mouse J315")
+        self.assertEqual(opened, [b"xctech-report-interface"])
+
+    def test_compx_sends_report_id_and_checksum_in_output_request(self):
+        opened: list[str] = []
+        dev = _FakeDevice(b"", opened, "", COMPX_CAPTURED_REPLY)
+        reading = vendor_hid.read_compx_battery(dev)
+
+        self.assertIsNotNone(reading)
+        self.assertEqual(len(dev.sent), 1)
+        self.assertEqual(len(dev.sent[0]), 20)
+        self.assertEqual(dev.sent[0][:2], b"\x13\x4a")
+        self.assertEqual(dev.sent[0][19], 0x5D)
+
+    def test_compx_retries_once_when_first_reply_is_empty(self):
+        class DelayedDevice(_FakeDevice):
+            def __init__(self):
+                super().__init__(b"", [], "", COMPX_CAPTURED_REPLY)
+                self.request_count = 0
+
+            def write(self, data) -> int:
+                self.request_count += 1
+                return super().write(data)
+
+            def read(self, _size, _timeout):
+                if self.request_count == 1:
+                    return b""
+                return self.read_frame
+
+        dev = DelayedDevice()
+        with mock.patch.object(
+            vendor_hid.time, "monotonic", side_effect=[0, 0, 1.1, 1.1, 1.1]
+        ), mock.patch.object(vendor_hid.time, "sleep"):
+            reading = vendor_hid.read_compx_battery(dev)
+
+        self.assertIsNotNone(reading)
+        self.assertEqual(reading.level, 97)
+        self.assertEqual(dev.request_count, 2)
+
+    def test_receiver33_sends_read_query(self):
+        dev = _FakeDevice(b"", [], "", INPHIC_CAPTURED_REPLY)
+        reading = vendor_hid.read_xctech_battery(dev)
+
+        self.assertIsNotNone(reading)
+        self.assertEqual(reading.level, 86)
+        self.assertEqual(dev.sent, [bytes([0, 0x10] + [0] * 31)])
 
     def test_reads_mchose_and_skips_audio(self):
         opened: list[str] = []

@@ -389,12 +389,12 @@ def parse_ajazz_legacy(frame: bytes) -> Reading | None:
 
 def parse_compx_battery(frame: bytes) -> Reading | None:
     """Compx 20-byte battery reply from shared ``3554:FA09`` receivers."""
-    if len(frame) < 20 or frame[:5] != b"\x13\x4a\x01\x00\x02":
+    if len(frame) < 20 or frame[0] != 0x13 or (frame[1] & 0x7F) != 0x4A:
         return None
     if (sum(frame[:19]) & 0xFF) != frame[19]:
         return None
     level, state = frame[5], frame[6]
-    if level > 100 or state not in (0x01, 0x10):
+    if not 1 <= level <= 100 or state not in (0x01, 0x10):
         return None
     charging = state == 0x10
     return Reading(
@@ -407,17 +407,31 @@ def parse_compx_battery(frame: bytes) -> Reading | None:
 
 
 def parse_xctech_battery(frame: bytes) -> Reading | None:
-    """XCTECH 33-byte receiver reply used by ``249A:5C2F`` mice."""
-    if len(frame) < 15 or frame[:5] != b"\x00\x10\x00\x01\x0b":
+    """33-byte report-0x10 battery reply from ``249A:5C2F`` receivers."""
+    if (
+        len(frame) != 33
+        or frame[:5] != b"\x00\x10\x00\x01\x0b"
+        or frame[13] not in (0, 1)
+        or frame[15] != 1
+    ):
         return None
     device_id = frame[5:9]
-    if not all(0x20 <= byte <= 0x7E for byte in device_id):
+    if (
+        not 0x41 <= device_id[0] <= 0x5A
+        or any(
+            not (0x41 <= byte <= 0x5A or 0x30 <= byte <= 0x39)
+            for byte in device_id[1:]
+        )
+    ):
         return None
     level = frame[14]
-    if level > 100:
+    if not 1 <= level <= 100:
         return None
+    charging = frame[13] == 1
     return Reading(
         level=level,
+        charging=charging,
+        status="заряжается" if charging else "",
         protocol="xctech-0x10",
         model=f"2.4G mouse {device_id.decode('ascii')}",
     )
@@ -638,14 +652,15 @@ def read_compx_battery(dev) -> Reading | None:
     query = bytearray(20)
     query[0:2] = b"\x13\x4a"
     query[19] = sum(query[:19]) & 0xFF
-    if not _write(dev, query):
-        return None
-
-    deadline = time.monotonic() + 1.0
-    while time.monotonic() < deadline:
-        reading = parse_compx_battery(_read(dev, 20, 200))
-        if reading is not None:
-            return reading
+    for attempt in range(2):
+        if _write(dev, query):
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline:
+                reading = parse_compx_battery(_read(dev, 20, 200))
+                if reading is not None:
+                    return reading
+        if attempt == 0:
+            time.sleep(0.2)
     return None
 
 
@@ -806,7 +821,12 @@ def _protocols_for(
         return []
     if brand == "xctech":
         usage = int(info.get("usage") or 0)
-        if (usage_page, usage) in ((0xFF01, 0x0010), (0x0001, 0x0002)):
+        interface_number = int(info.get("interface_number") or -1)
+        # On 249A:5C2F the 33-byte in/out report is MI_02, which hidapi
+        # exposes as generic desktop usage 0/0 rather than FF01:0010.
+        if (usage_page, usage) == (0xFF01, 0x0010) or (
+            interface_number == 2 and (usage_page, usage) == (0x0001, 0x0000)
+        ):
             return [("xctech-0x10", read_xctech_battery)]
         return []
 

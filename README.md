@@ -18,7 +18,7 @@ Volt показывает заряд беспроводной мыши и кла
 
 **Linux.** Два варианта:
 
-- `volt_0.3.5_amd64.deb` — `sudo apt install ./volt_0.3.5_amd64.deb`;
+- `volt_0.3.6_amd64.deb` — `sudo apt install ./volt_0.3.6_amd64.deb`;
 - `Volt-linux-x86_64.tar.gz` — распаковать и запустить `./Volt`.
 
 В tar.gz-сборке udev-правило нужно поставить отдельно, иначе мышь Attack Shark,
@@ -64,6 +64,8 @@ sudo udevadm trigger --subsystem-match=hidraw
 На Windows:
 
 - те же устройства через hidapi, включая MCHOSE и AJAZZ;
+- Compx-клавиатуры на ресивере `3554:FA09` и 2.4G-мыши на ресивере
+  `249A:5C2F`, если устройство отвечает на документированный запрос;
 - Bluetooth Classic и BLE через свойство PnP `System.Devices.BatteryLife`;
 - HID-устройства со стандартной battery-коллекцией, если они отдают заряд.
 
@@ -77,6 +79,12 @@ sudo udevadm trigger --subsystem-match=hidraw
   новый `0x4D`/`0x0900`, `gmouse` `AA 30`, старый A5 `0x83`;
 - AJAZZ: статус `0x05` после опроса `0xF7`, а также `0x10` и 17-байтовый
   запрос `04` у AJ139 Pro.
+
+Для Compx `3554:FA09` используется 20-байтовый запрос `13 4A` с checksum и
+проверяются только ответы команды `4A`. Для ресивера `249A:5C2F` опрашивается
+интерфейс 2 (не обычная мышиная коллекция); модель, состояние и заряд берутся
+из 33-байтового отчёта. Одного VID/PID недостаточно для гарантии поддержки:
+отдельные модели на этих ресиверах не отвечают или используют другой протокол.
 
 Все запросы только читают состояние, настройки не меняются. Если донгл не
 опознан по VID/PID, Volt смотрит на имя производителя, а незнакомые
@@ -141,7 +149,7 @@ python -m pip install PySide6 hidapi pyinstaller
 pyinstaller --noconfirm --clean packaging/volt.spec
 ```
 
-На Linux получится `dist/Volt`, потом `sh packaging/build_linux.sh 0.3.5 amd64`
+На Linux получится `dist/Volt`, потом `sh packaging/build_linux.sh 0.3.6 amd64`
 соберёт `.deb` и `.tar.gz`. На Windows получится `dist/Volt.exe`.
 
 GitHub Actions запускает тесты, собирает Linux и Windows, а по тегу `v*`
@@ -155,7 +163,7 @@ python -m unittest discover -s tests -v
 
 Проверяются парсер кадров мыши, подтверждение уровня, зарядка, состояния
 клавиатуры, история, порог уведомлений, sysfs/BlueZ/UPower, фильтрация аудио,
-склейка дублей, протоколы MCHOSE и AJAZZ, Windows-бэкенд и сборка Qt-окна
+склейка дублей, протоколы MCHOSE, AJAZZ и 2.4G-ресиверов, Windows-бэкенд и сборка Qt-окна
 без дисплея.
 
 ## Данные
