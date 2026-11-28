@@ -245,6 +245,12 @@ class SharedReceiverParserTests(unittest.TestCase):
         self.assertFalse(reading.charging)
         self.assertEqual(reading.model, "2.4G mouse J315")
 
+    def test_receiver33_parses_capture_without_report_id_prefix(self):
+        reading = vendor_hid.parse_xctech_battery(INPHIC_CAPTURED_REPLY[1:])
+        self.assertIsNotNone(reading)
+        self.assertEqual(reading.level, 86)
+        self.assertEqual(reading.model, "2.4G mouse J315")
+
     def test_receiver33_keeps_level_while_charging(self):
         reading = vendor_hid.parse_xctech_battery(_xctech_frame(75, charging=True))
         self.assertIsNotNone(reading)
@@ -559,11 +565,40 @@ class VendorSourceTests(unittest.TestCase):
 
     def test_receiver33_sends_read_query(self):
         dev = _FakeDevice(b"", [], "", INPHIC_CAPTURED_REPLY)
-        reading = vendor_hid.read_xctech_battery(dev)
+        trace: list[str] = []
+        reading = vendor_hid.read_xctech_battery(dev, trace)
 
         self.assertIsNotNone(reading)
         self.assertEqual(reading.level, 86)
         self.assertEqual(dev.sent, [bytes([0, 0x10] + [0] * 31)])
+        self.assertIn("tx#1=33/33", trace)
+        self.assertTrue(any(item.startswith("rx(33)=") for item in trace))
+        self.assertIn("decoded=2.4G mouse J315 level=86 charging=False", trace)
+
+    def test_receiver33_retries_after_empty_first_read(self):
+        class DelayedDevice(_FakeDevice):
+            def __init__(self):
+                super().__init__(b"", [], "", INPHIC_CAPTURED_REPLY)
+                self.request_count = 0
+
+            def write(self, data) -> int:
+                self.request_count += 1
+                return super().write(data)
+
+            def read(self, _size, _timeout):
+                if self.request_count == 1:
+                    return b""
+                return self.read_frame
+
+        dev = DelayedDevice()
+        with mock.patch.object(
+            vendor_hid.time, "monotonic", side_effect=[0, 0, 0.7, 0.7, 0.7]
+        ), mock.patch.object(vendor_hid.time, "sleep"):
+            reading = vendor_hid.read_xctech_battery(dev)
+
+        self.assertIsNotNone(reading)
+        self.assertEqual(reading.level, 86)
+        self.assertEqual(dev.request_count, 2)
 
     def test_reads_mchose_and_skips_audio(self):
         opened: list[str] = []

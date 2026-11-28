@@ -407,15 +407,17 @@ def parse_compx_battery(frame: bytes) -> Reading | None:
 
 
 def parse_xctech_battery(frame: bytes) -> Reading | None:
-    """33-byte report-0x10 battery reply from ``249A:5C2F`` receivers."""
+    """Parse the 32-byte 0x10 reply, with or without HID report-ID zero."""
+    if len(frame) == 33 and frame[0] == 0:
+        frame = frame[1:]
     if (
-        len(frame) != 33
-        or frame[:5] != b"\x00\x10\x00\x01\x0b"
-        or frame[13] not in (0, 1)
-        or frame[15] != 1
+        len(frame) != 32
+        or frame[:4] != b"\x10\x00\x01\x0b"
+        or frame[12] not in (0, 1)
+        or frame[14] != 1
     ):
         return None
-    device_id = frame[5:9]
+    device_id = frame[4:8]
     if (
         not 0x41 <= device_id[0] <= 0x5A
         or any(
@@ -424,10 +426,10 @@ def parse_xctech_battery(frame: bytes) -> Reading | None:
         )
     ):
         return None
-    level = frame[14]
+    level = frame[13]
     if not 1 <= level <= 100:
         return None
-    charging = frame[13] == 1
+    charging = frame[12] == 1
     return Reading(
         level=level,
         charging=charging,
@@ -664,18 +666,39 @@ def read_compx_battery(dev) -> Reading | None:
     return None
 
 
-def read_xctech_battery(dev) -> Reading | None:
+def read_xctech_battery(dev, trace: list[str] | None = None) -> Reading | None:
     """Read battery from an XCTECH mouse receiver via its 33-byte endpoint."""
     query = bytearray(33)
     query[1] = 0x10
-    if not _write(dev, query):
-        return None
-
-    deadline = time.monotonic() + 1.0
-    while time.monotonic() < deadline:
-        reading = parse_xctech_battery(_read(dev, 33, 200))
-        if reading is not None:
-            return reading
+    for attempt in range(2):
+        try:
+            written = int(dev.write(bytes(query)))
+        except Exception as exc:  # noqa: BLE001 — surfaced in diagnose.txt
+            written = 0
+            if trace is not None:
+                trace.append(f"tx#{attempt + 1} error={type(exc).__name__}: {exc}")
+        if written == len(query):
+            if trace is not None:
+                trace.append(f"tx#{attempt + 1}=33/33")
+            deadline = time.monotonic() + 0.6
+            while time.monotonic() < deadline:
+                frame = _read(dev, 33, 200)
+                if frame and trace is not None and len(trace) < 6:
+                    trace.append(f"rx({len(frame)})={frame[:16].hex()}")
+                reading = parse_xctech_battery(frame)
+                if reading is not None:
+                    if trace is not None:
+                        trace.append(
+                            f"decoded={reading.model} level={reading.level} "
+                            f"charging={reading.charging}"
+                        )
+                    return reading
+                if frame and trace is not None and len(trace) < 6:
+                    trace.append("rx=unrecognized")
+        elif trace is not None:
+            trace.append(f"tx#{attempt + 1}={written}/33")
+        if attempt == 0:
+            time.sleep(0.2)
     return None
 
 
@@ -1129,9 +1152,13 @@ def diagnose() -> list[str]:
                 lines.append(head + f" -> не открылся: {exc}")
                 continue
             try:
+                trace: list[str] = []
                 for name, func in protocols:
                     try:
-                        reading = func(dev)  # type: ignore[operator]
+                        if name == "xctech-0x10":
+                            reading = read_xctech_battery(dev, trace)
+                        else:
+                            reading = func(dev)  # type: ignore[operator]
                     except Exception as exc:  # noqa: BLE001
                         lines.append(head + f" -> {name}: ошибка {exc}")
                         continue
@@ -1140,10 +1167,12 @@ def diagnose() -> list[str]:
                             head
                             + f" -> {name}: {reading.level}%"
                             + (" зарядка" if reading.charging else "")
+                            + (f" [{'; '.join(trace)}]" if trace else "")
                         )
                         break
                 else:
-                    lines.append(head + " -> ни один протокол не ответил")
+                    detail = f" [{'; '.join(trace)}]" if trace else ""
+                    lines.append(head + " -> ни один протокол не ответил" + detail)
             finally:
                 try:
                     dev.close()
