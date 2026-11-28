@@ -2,7 +2,7 @@
 # Собирает .deb и tar.gz из готового dist/Volt.
 set -eu
 
-VERSION="${1:-0.3.8}"
+VERSION="${1:-0.3.9}"
 ARCH="${2:-amd64}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DIST="$ROOT/dist"
@@ -44,7 +44,7 @@ Depends: libnotify-bin, libegl1, libxkbcommon-x11-0, libdbus-1-3, libfontconfig1
 Recommends: upower, bluez
 Description: Заряд беспроводных мышей и клавиатур
  Volt показывает заряд беспроводной периферии и присылает
- уведомление, когда остаётся 10% и меньше.
+ уведомление, когда остаётся 15% и меньше.
 EOF
 
 dpkg-deb --build --root-owner-group "$PKG" \

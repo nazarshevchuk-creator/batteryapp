@@ -8,6 +8,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from . import paths
+
 APP_ID = "ru.mazik23.volt"
 RUN_VALUE = "Volt"
 
@@ -92,6 +94,21 @@ def set_enabled(enabled: bool) -> bool:
             )
         else:
             path.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
+
+
+def ensure_default_enabled() -> bool:
+    """Enable login startup once, unless the user has already chosen a setting."""
+    marker = paths.CONFIG_DIR / "autostart-configured"
+    try:
+        if marker.is_file():
+            return True
+        if not set_enabled(True):
+            return False
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("enabled\n", encoding="utf-8")
         return True
     except OSError:
         return False

@@ -51,7 +51,7 @@ cat > "$HOME/.local/share/applications/ru.mazik23.volt.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Volt
-Comment=Заряд беспроводных устройств с оповещением при 10%
+Comment=Заряд беспроводных устройств с оповещением при 15%
 Exec=$APP_DIR/run.sh
 Icon=$HOME/.local/share/icons/hicolor/512x512/apps/ru.mazik23.volt.png
 StartupWMClass=ru.mazik23.volt

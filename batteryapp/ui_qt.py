@@ -51,7 +51,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import __version__, autostart, paths
-from .core import create_monitor
+from .core import Notifier, create_monitor
 from .logging_util import log
 from .resources import icon_path
 
@@ -76,6 +76,10 @@ KIND_SYMBOLS = {
     "headset": "🎧",
     "gamepad": "🎮",
     "device": "🔋",
+}
+PLACEHOLDER_STATUSES = {
+    "mouse": "донгл мыши не найден",
+    "keyboard": "клавиатура не найдена",
 }
 
 CSS = """
@@ -277,6 +281,24 @@ def chip_state(state: dict) -> tuple[str, str]:
     if level is not None:
         return "●  не в сети", "offline"
     return "●  нет данных", "muted"
+
+
+def _visible_states(snapshot: dict) -> list[dict]:
+    represented_kinds = {
+        state.get("kind")
+        for key, state in snapshot.items()
+        if key not in PLACEHOLDER_STATUSES
+        and state.get("kind") in PLACEHOLDER_STATUSES
+    }
+    return [
+        state
+        for key, state in snapshot.items()
+        if not (
+            key in PLACEHOLDER_STATUSES
+            and state.get("status") == PLACEHOLDER_STATUSES[key]
+            and key in represented_kinds
+        )
+    ]
 
 
 def last_change_info(samples: list[dict]) -> tuple[float, int, int] | None:
@@ -996,7 +1018,9 @@ class MainWindow(QMainWindow):
         title_box.setSpacing(1)
         hero_title = QLabel(APP_NAME)
         hero_title.setObjectName("heroTitle")
-        hero_sub = QLabel("Батареи беспроводных устройств · оповещение при 10%")
+        hero_sub = QLabel(
+            f"Батареи беспроводных устройств · оповещение при {Notifier.THRESHOLD}%"
+        )
         hero_sub.setObjectName("heroSub")
         title_box.addWidget(hero_title)
         title_box.addWidget(hero_sub)
@@ -1070,7 +1094,7 @@ class MainWindow(QMainWindow):
         root.addWidget(scroll, 1)
 
         footer = QHBoxLayout()
-        threshold = QLabel("Порог 10%")
+        threshold = QLabel(f"Порог {Notifier.THRESHOLD}%")
         threshold.setObjectName("footerChip")
         footer.addWidget(threshold, 0, Qt.AlignLeft)
         version = QLabel(f"v{__version__}")
@@ -1132,7 +1156,12 @@ class MainWindow(QMainWindow):
 
     def _toggle_autostart(self, checked: bool) -> None:
         if not autostart.set_enabled(checked):
+            blocked = self.autostart_action.blockSignals(True)
             self.autostart_action.setChecked(not checked)
+            self.autostart_action.blockSignals(blocked)
+            QMessageBox.warning(
+                self, APP_NAME, "Не удалось изменить настройку автозапуска."
+            )
 
     # -- обновление -------------------------------------------------------
 
@@ -1162,7 +1191,7 @@ class MainWindow(QMainWindow):
 
     def _sync_cards(self, snap: dict) -> None:
         states = sorted(
-            snap.values(),
+            _visible_states(snap),
             key=lambda st: (
                 KIND_ORDER.get(st.get("kind") or "device", 9),
                 (st.get("model") or "").lower(),
@@ -1305,6 +1334,8 @@ def run(notify: bool = True, debug: bool = False, startup_hidden: bool = False) 
     app.setQuitOnLastWindowClosed(False)
 
     instance = SingleInstance()
+    if not autostart.ensure_default_enabled():
+        log("ui: не удалось включить автозапуск по умолчанию")
     if instance.notify_existing():
         return 0
 

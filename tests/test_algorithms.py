@@ -248,14 +248,17 @@ class NotifierTests(unittest.TestCase):
         self.notifier.check(state)
 
     def test_threshold_and_no_spam(self):
-        self.check(11)
-        self.assertEqual(len(self.calls), 0)
-        self.check(10)
-        self.assertEqual(len(self.calls), 1)
-        self.check(9)
-        self.assertEqual(len(self.calls), 1)
         self.check(16)
-        self.check(9)
+        self.assertEqual(len(self.calls), 0)
+        self.check(15)
+        self.assertEqual(len(self.calls), 1)
+        self.check(14)
+        self.assertEqual(len(self.calls), 1)
+        self.check(20)
+        self.check(15)
+        self.assertEqual(len(self.calls), 1)
+        self.check(21)
+        self.check(15)
         self.assertEqual(len(self.calls), 2)
 
     def test_charging_and_offline_are_ignored(self):
@@ -269,6 +272,22 @@ class NotifierTests(unittest.TestCase):
         self.assertIn("Volt", args)
         self.assertTrue(any(str(a).endswith("assets/icon.png") for a in args))
         self.assertIn("осталось 7%", " ".join(args))
+
+    def test_windows_notification_triggers_at_fifteen_percent(self):
+        toast = mock.Mock()
+        winotify = mock.Mock()
+        winotify.Notification.return_value = toast
+
+        with (
+            mock.patch.object(core.sys, "platform", "win32"),
+            mock.patch.dict("sys.modules", {"winotify": winotify}),
+        ):
+            self.check(16)
+            self.check(15)
+
+        winotify.Notification.assert_called_once()
+        self.assertIn("осталось 15%", winotify.Notification.call_args.kwargs["title"])
+        toast.show.assert_called_once_with()
 
 
 if __name__ == "__main__":

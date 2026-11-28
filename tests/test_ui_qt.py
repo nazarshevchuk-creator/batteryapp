@@ -54,6 +54,45 @@ class UiLogicTests(unittest.TestCase):
         self.assertEqual(stats["max"], 80)
         self.assertEqual(stats["count"], 3)
 
+    def test_hides_missing_native_cards_when_external_device_is_present(self):
+        snapshot = {
+            "mouse": {
+                "key": "mouse",
+                "kind": "mouse",
+                "status": "донгл мыши не найден",
+            },
+            "keyboard": {
+                "key": "keyboard",
+                "kind": "keyboard",
+                "status": "клавиатура не найдена",
+            },
+            "vendor:mouse": {
+                "key": "vendor:mouse",
+                "kind": "mouse",
+                "status": "",
+            },
+        }
+
+        states = ui_qt._visible_states(snapshot)
+
+        self.assertEqual(
+            {state["key"] for state in states},
+            {"keyboard", "vendor:mouse"},
+        )
+
+        snapshot["vendor:keyboard"] = {
+            "key": "vendor:keyboard",
+            "kind": "keyboard",
+            "status": "не найдено",
+        }
+
+        states = ui_qt._visible_states(snapshot)
+
+        self.assertEqual(
+            {state["key"] for state in states},
+            {"vendor:mouse", "vendor:keyboard"},
+        )
+
     def test_window_builds_cards(self):
         class FakeMonitor:
             history = None

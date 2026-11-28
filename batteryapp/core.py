@@ -713,10 +713,10 @@ class HistoryStore:
 # ---------------------------------------------------------------------------
 
 class Notifier:
-    """Одно оповещение на цикл разряда, с гистерезисом 15%."""
+    """Одно оповещение за цикл разряда; повторное после заряда выше 20%."""
 
-    THRESHOLD = 10
-    REARM = 15
+    THRESHOLD = 15
+    REARM = 20
 
     def __init__(self, path: str | None = None):
         self.path = path or str(paths.NOTIFIER_PATH)

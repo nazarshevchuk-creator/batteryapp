@@ -1,7 +1,7 @@
 # Volt
 
 Volt показывает заряд беспроводной мыши и клавиатуры и предупреждает, когда
-остаётся 10% или меньше. Работает на Linux и Windows, интерфейс на Qt 6,
+остаётся 15% или меньше. Работает на Linux и Windows, интерфейс на Qt 6,
 поэтому на обеих системах выглядит одинаково.
 
 Наушники G435 и другие аудиоустройства специально не поддерживаются. У G435
@@ -18,7 +18,7 @@ Volt показывает заряд беспроводной мыши и кла
 
 **Linux.** Два варианта:
 
-- `volt_0.3.8_amd64.deb` — `sudo apt install ./volt_0.3.8_amd64.deb`;
+- `volt_0.3.9_amd64.deb` — `sudo apt install ./volt_0.3.9_amd64.deb`;
 - `Volt-linux-x86_64.tar.gz` — распаковать и запустить `./Volt`.
 
 В tar.gz-сборке udev-правило нужно поставить отдельно, иначе мышь Attack Shark,
@@ -123,8 +123,10 @@ cd batteryapp
 spawn-at-startup "/home/<user>/batteryapp/run.sh" "--hidden"
 ```
 
-В обычных DE проще поставить галочку в меню приложения: Volt сам создаст
-файл в `~/.config/autostart`.
+При первом запуске Volt включает автозапуск при входе в систему: на Linux
+создаётся файл в `~/.config/autostart`, на Windows — запись текущего
+пользователя в реестре. Настройку можно отключить в меню приложения
+«Запускать при входе».
 
 ## Windows: запуск из исходников
 
@@ -149,7 +151,7 @@ python -m pip install PySide6 hidapi pyinstaller
 pyinstaller --noconfirm --clean packaging/volt.spec
 ```
 
-На Linux получится `dist/Volt`, потом `sh packaging/build_linux.sh 0.3.8 amd64`
+На Linux получится `dist/Volt`, потом `sh packaging/build_linux.sh 0.3.9 amd64`
 соберёт `.deb` и `.tar.gz`. На Windows получится `dist/Volt.exe`.
 
 GitHub Actions запускает тесты, собирает Linux и Windows, а по тегу `v*`

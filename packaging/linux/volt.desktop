@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=Volt
-Comment=Заряд беспроводных устройств с оповещением при 10%
+Comment=Заряд беспроводных устройств с оповещением при 15%
 Exec=/opt/volt/Volt
 Icon=ru.mazik23.volt
 Terminal=false
