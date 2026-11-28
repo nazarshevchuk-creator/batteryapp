@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
 import unittest
 from unittest import mock
 
@@ -214,7 +215,7 @@ class MonitorFactoryTests(unittest.TestCase):
             mock.patch.object(
                 windows.time,
                 "time",
-                return_value=100 + core.EXTERNAL_OFFLINE_GRACE - 1,
+                return_value=100 + monitor.EXTERNAL_OFFLINE_GRACE - 1,
             ),
         ):
             monitor.scan_sources()
@@ -225,7 +226,7 @@ class MonitorFactoryTests(unittest.TestCase):
             mock.patch.object(
                 windows.time,
                 "time",
-                return_value=100 + core.EXTERNAL_OFFLINE_GRACE,
+                return_value=100 + monitor.EXTERNAL_OFFLINE_GRACE,
             ),
         ):
             monitor.scan_sources()
@@ -233,6 +234,61 @@ class MonitorFactoryTests(unittest.TestCase):
         self.assertEqual(
             monitor._external["vendor:mouse"]["status"], "не найдено"
         )
+
+    def test_vendor_devices_publish_before_slow_bluetooth_scan(self):
+        state = make_state(
+            key="vendor:keyboard",
+            kind="keyboard",
+            model="2.4G keyboard",
+            level=72,
+            source="vendor-hid",
+        )
+
+        class VendorSource:
+            name = "vendor-hid"
+
+            def poll(self):
+                return [state]
+
+        class SlowSource:
+            name = "windows-bluetooth"
+
+            def poll(self):
+                entered.set()
+                release.wait(timeout=2)
+                return []
+
+        entered = threading.Event()
+        release = threading.Event()
+        monitor = windows.WindowsMonitor(notify=False, history=False)
+        monitor.sources = [VendorSource(), SlowSource()]
+        thread = threading.Thread(target=monitor.scan_sources)
+        with mock.patch.object(windows, "save_last_known", lambda *a, **kw: None):
+            thread.start()
+            try:
+                self.assertTrue(entered.wait(timeout=2))
+                self.assertIn("vendor:keyboard", monitor.snapshot())
+            finally:
+                release.set()
+                thread.join(timeout=2)
+        self.assertFalse(thread.is_alive())
+
+    def test_bluetooth_source_states_expire_independently(self):
+        monitor = windows.WindowsMonitor(notify=False, history=False)
+        state = make_state(
+            key="winbt:mouse",
+            kind="mouse",
+            model="Bluetooth mouse",
+            level=72,
+            source="windows-bluetooth",
+        )
+        monitor._publish_bluetooth({"winbt:mouse": state}, now=100)
+        self.assertTrue(monitor.snapshot()["winbt:mouse"]["online"])
+
+        monitor._publish_bluetooth({}, now=100 + monitor.EXTERNAL_OFFLINE_GRACE)
+        snapshot = monitor.snapshot()["winbt:mouse"]
+        self.assertFalse(snapshot["online"])
+        self.assertEqual(snapshot["status"], "не найдено")
 
 
 if __name__ == "__main__":
