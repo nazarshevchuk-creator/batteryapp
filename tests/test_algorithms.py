@@ -161,6 +161,7 @@ class KeyboardDecisionTests(unittest.TestCase):
         )
         self.assertEqual(decision.level, 40)
         self.assertFalse(decision.charging)
+        self.assertEqual(decision.wait, 5)
 
     def test_wired_charges_and_keeps_last(self):
         decision = core.decide_keyboard_state([], wired=True, last_level=85)

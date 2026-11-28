@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import unittest
 from unittest import mock
 
@@ -487,6 +488,86 @@ class ReportSizeTests(unittest.TestCase):
 
 
 class VendorSourceTests(unittest.TestCase):
+    def test_reads_independent_receivers_concurrently(self):
+        infos = [
+            {
+                "vendor_id": 0x3554,
+                "product_id": 0xFA09,
+                "product_string": "2.4G Wireless Receiver",
+                "manufacturer_string": "CX",
+                "path": b"compx",
+                "usage_page": 0xFF02,
+                "usage": 0x0002,
+            },
+            {
+                "vendor_id": 0x249A,
+                "product_id": 0x5C2F,
+                "product_string": "Wireless-Receiver",
+                "manufacturer_string": "XCTECH",
+                "path": b"xctech",
+                "interface_number": 2,
+                "usage_page": 0x0001,
+                "usage": 0x0000,
+            },
+        ]
+        fake = _FakeHid(infos, b"", [])
+        source = vendor_hid.VendorHidSource()
+        barrier = threading.Barrier(2)
+
+        def read_group(_key, _group):
+            barrier.wait(timeout=2)
+            return vendor_hid.Reading(80)
+
+        with (
+            mock.patch.object(vendor_hid, "hid", fake),
+            mock.patch.object(source, "_read_group", side_effect=read_group),
+        ):
+            states = source.poll()
+
+        self.assertEqual(len(states), 2)
+
+    def test_cached_protocol_retries_only_the_known_interface(self):
+        opened: list[str] = []
+        group = [
+            {
+                "vendor_id": 0x248A,
+                "product_id": 0x1234,
+                "product_string": "AJAZZ Wireless Receiver",
+                "path": b"other-interface",
+                "usage_page": 0xFF00,
+                "interface_number": 0,
+            },
+            {
+                "vendor_id": 0x248A,
+                "product_id": 0x1234,
+                "product_string": "AJAZZ Wireless Receiver",
+                "path": b"working-interface",
+                "usage_page": 0xFF00,
+                "interface_number": 1,
+            },
+        ]
+        fake = _FakeHid([], b"", opened)
+        source = vendor_hid.VendorHidSource()
+        key = vendor_hid._group_key(group[0])
+        source._protocol_cache[key] = (b"working-interface", "known-protocol")
+        fallback = mock.Mock()
+        with (
+            mock.patch.object(vendor_hid, "hid", fake),
+            mock.patch.object(
+                vendor_hid,
+                "_protocols_for",
+                return_value=[
+                    ("known-protocol", lambda _dev: None),
+                    ("fallback-protocol", fallback),
+                ],
+            ),
+        ):
+            reading = source._read_group(key, group)
+
+        self.assertIsNone(reading)
+        self.assertEqual(opened, [b"working-interface"])
+        fallback.assert_not_called()
+
     def test_reads_compx_only_from_vendor_interface(self):
         opened: list[str] = []
         infos = [

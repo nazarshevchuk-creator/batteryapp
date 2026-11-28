@@ -456,7 +456,7 @@ def decide_keyboard_state(
             charging=wired,
             status="по кабелю" if wired else "",
             model=_short_kb_name(best.node.name),
-            wait=10 if wired else (30 if best.online else 10),
+            wait=10 if wired else (5 if best.online else 10),
         )
 
     if wired:

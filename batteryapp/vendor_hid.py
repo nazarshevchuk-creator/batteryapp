@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 
 try:  # hidapi: на Windows обязателен, на Linux ставится из requirements
@@ -950,7 +951,7 @@ class VendorHidSource:
         self._cache: dict[str, dict] = {}
         self._last_scan = 0.0
         self._pending_offline: dict[str, tuple[float, dict, dict]] = {}
-        self._protocol_cache: dict[tuple[int, int, str], str] = {}
+        self._protocol_cache: dict[tuple[int, int, str], tuple[object, str]] = {}
         self._last_summary: tuple[int, int] | None = None
 
     def poll(self) -> list[dict]:
@@ -987,12 +988,26 @@ class VendorHidSource:
             log(f"vendor: HID {len(infos)} устройств, кандидатов {len(groups)}")
 
         found: dict[str, dict] = {}
-        for key, group in groups.items():
-            reading = self._read_group(key, group)
-            if reading is None:
-                continue
-            state = self._make_state(key, group, reading)
-            found[state["key"]] = state
+        if groups:
+            with ThreadPoolExecutor(
+                max_workers=min(4, len(groups)),
+                thread_name_prefix="vendor-hid",
+            ) as executor:
+                futures = {
+                    executor.submit(self._read_group, key, group): (key, group)
+                    for key, group in groups.items()
+                }
+                for future in as_completed(futures):
+                    key, group = futures[future]
+                    try:
+                        reading = future.result()
+                    except Exception as exc:  # noqa: BLE001
+                        log(f"vendor: {key[0]:04x}:{key[1]:04x}: {exc}")
+                        continue
+                    if reading is None:
+                        continue
+                    state = self._make_state(key, group, reading)
+                    found[state["key"]] = state
         self._confirm_offline(found, now)
         self._cache = found
         return [dict(state) for state in found.values()]
@@ -1053,47 +1068,78 @@ class VendorHidSource:
             ),
         )
         cached = self._protocol_cache.get(key)
+        if cached is not None:
+            cached_path, cached_name = cached
+            cached_info = next(
+                (info for info in ordered if info.get("path") == cached_path),
+                None,
+            )
+            if cached_info is not None:
+                cached_protocol = next(
+                    (
+                        protocol
+                        for protocol in _protocols_for(cached_info, kind, brand)
+                        if protocol[0] == cached_name
+                    ),
+                    None,
+                )
+                if cached_protocol is not None:
+                    return self._read_protocols(
+                        key, cached_info, [cached_protocol]
+                    )
+            self._protocol_cache.pop(key, None)
 
         for info in ordered:
             protocols = _protocols_for(info, kind, brand)
             if not protocols:
                 continue
-            path = info.get("path")
-            if not path:
-                continue
-            try:
-                dev = hid.device()
-                dev.open_path(path)
-            except Exception as exc:  # noqa: BLE001
-                if self.debug:
-                    print(f"[vendor] {path}: не открылся: {exc}", flush=True)
-                continue
+            reading = self._read_protocols(key, info, protocols)
+            if reading is not None:
+                return reading
+        return None
 
-            try:
-                if cached:
-                    protocols.sort(key=lambda item: 0 if item[0] == cached else 1)
-                for name, func in protocols:
-                    try:
-                        reading = func(dev)  # type: ignore[operator]
-                    except Exception as exc:  # noqa: BLE001
-                        if self.debug:
-                            print(f"[vendor] {name}: ошибка {exc}", flush=True)
-                        continue
-                    if reading is not None:
-                        reading.protocol = reading.protocol or name
-                        self._protocol_cache[key] = name
-                        if self.debug:
-                            print(
-                                f"[vendor] {name}: {reading.level}% "
-                                f"{'заряжается' if reading.charging else ''}".rstrip(),
-                                flush=True,
-                            )
-                        return reading
-            finally:
+    def _read_protocols(
+        self,
+        key: tuple[int, int, str],
+        info: dict,
+        protocols: list[tuple[str, object]],
+    ) -> Reading | None:
+        path = info.get("path")
+        if not path:
+            return None
+        try:
+            dev = hid.device()
+            dev.open_path(path)
+        except Exception as exc:  # noqa: BLE001
+            if self.debug:
+                print(f"[vendor] {path}: не открылся: {exc}", flush=True)
+            return None
+
+        try:
+            for name, func in protocols:
                 try:
-                    dev.close()
-                except Exception:  # noqa: BLE001
-                    pass
+                    reading = func(dev)  # type: ignore[operator]
+                except Exception as exc:  # noqa: BLE001
+                    if self.debug:
+                        print(f"[vendor] {name}: ошибка {exc}", flush=True)
+                    continue
+                if reading is None:
+                    continue
+
+                reading.protocol = reading.protocol or name
+                self._protocol_cache[key] = (path, name)
+                if self.debug:
+                    print(
+                        f"[vendor] {name}: {reading.level}% "
+                        f"{'заряжается' if reading.charging else ''}".rstrip(),
+                        flush=True,
+                    )
+                return reading
+        finally:
+            try:
+                dev.close()
+            except Exception:  # noqa: BLE001
+                pass
         return None
 
     def _read_ajazz_legacy(self, group: list[dict]) -> Reading | None:

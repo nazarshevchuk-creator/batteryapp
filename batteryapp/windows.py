@@ -438,6 +438,7 @@ class WindowsKeyboardReader:
 
 class WindowsBluetoothSource:
     name = "windows-bluetooth"
+    SCAN_INTERVAL = 10.0
 
     def poll(self) -> list[dict]:
         if sys.platform != "win32":
@@ -517,6 +518,7 @@ class WindowsBluetoothSource:
 
 class WindowsHidBatterySource:
     name = "windows-hid"
+    SCAN_INTERVAL = 5.0
 
     def poll(self) -> list[dict]:
         if hid is None or sys.platform != "win32":
@@ -602,7 +604,7 @@ class WindowsHidBatterySource:
 
 class WindowsMonitor:
     EXTERNAL_SCAN_INTERVAL = 2.0
-    AUXILIARY_SCAN_INTERVAL = 30.0
+    AUXILIARY_SCAN_INTERVAL = 10.0
     EXTERNAL_OFFLINE_GRACE = 20.0
     MOUSE_OFFLINE_GRACE = 4.0
     KEYBOARD_OFFLINE_GRACE = 30.0
@@ -630,7 +632,7 @@ class WindowsMonitor:
         self._last_known_lock = threading.Lock()
         self._scan_stop = threading.Event()
         self._scan_thread: threading.Thread | None = None
-        self._auxiliary_thread: threading.Thread | None = None
+        self._auxiliary_threads: dict[str, threading.Thread] = {}
         self._last_known = load_last_known()
         self._logged_external: set[str] = set()
 
@@ -642,10 +644,10 @@ class WindowsMonitor:
             scan_running = True
         else:
             scan_running = False
-        if self._auxiliary_thread and self._auxiliary_thread.is_alive():
-            auxiliary_running = True
-        else:
-            auxiliary_running = False
+        auxiliary_running = (
+            len(self._auxiliary_threads) == len(self.auxiliary_sources)
+            and all(thread.is_alive() for thread in self._auxiliary_threads.values())
+        )
         if scan_running and auxiliary_running:
             return
         self._scan_stop.clear()
@@ -654,19 +656,26 @@ class WindowsMonitor:
                 target=self._scan_loop, name="win-battery-sources", daemon=True
             )
             self._scan_thread.start()
-        if not auxiliary_running:
-            self._auxiliary_thread = threading.Thread(
+        for source in self.auxiliary_sources:
+            source_name = getattr(source, "name", type(source).__name__)
+            thread = self._auxiliary_threads.get(source_name)
+            if thread and thread.is_alive():
+                continue
+            thread = threading.Thread(
                 target=self._auxiliary_loop,
-                name="win-auxiliary-battery-sources",
+                args=(source,),
+                name=f"win-{source_name}",
                 daemon=True,
             )
-            self._auxiliary_thread.start()
+            self._auxiliary_threads[source_name] = thread
+            thread.start()
 
     def stop(self) -> None:
         self.mouse.stop()
         self.keyboard.stop()
         self._scan_stop.set()
-        for thread in (self._scan_thread, self._auxiliary_thread):
+        threads = [self._scan_thread, *self._auxiliary_threads.values()]
+        for thread in threads:
             if thread:
                 thread.join(timeout=5)
         if self.history is not None:
@@ -680,19 +689,20 @@ class WindowsMonitor:
                 log(f"win-sources: ошибка сканирования: {exc}")
             self._scan_stop.wait(self.EXTERNAL_SCAN_INTERVAL)
 
-    def _auxiliary_loop(self) -> None:
+    def _auxiliary_loop(self, source) -> None:
+        source_name = getattr(source, "name", type(source).__name__)
+        interval = getattr(source, "SCAN_INTERVAL", self.AUXILIARY_SCAN_INTERVAL)
         while not self._scan_stop.is_set():
             states: list[dict] = []
-            for source in self.auxiliary_sources:
-                try:
-                    states.extend(source.poll())
-                except Exception as exc:  # noqa: BLE001
-                    log(f"win-sources: {source.name}: {exc}")
             try:
-                self._publish_auxiliary(merge_states(states))
+                states.extend(source.poll())
             except Exception as exc:  # noqa: BLE001
-                log(f"win-sources: auxiliary scan failed: {exc}")
-            self._scan_stop.wait(self.AUXILIARY_SCAN_INTERVAL)
+                log(f"win-sources: {source_name}: {exc}")
+            try:
+                self._publish_auxiliary(merge_states(states), source=source_name)
+            except Exception as exc:  # noqa: BLE001
+                log(f"win-sources: {source_name} scan failed: {exc}")
+            self._scan_stop.wait(interval)
 
     def scan_sources(self) -> None:
         with self._scan_lock:
@@ -772,7 +782,10 @@ class WindowsMonitor:
                     save_last_known(key, level)
 
     def _publish_auxiliary(
-        self, found: dict[str, dict], now: float | None = None
+        self,
+        found: dict[str, dict],
+        now: float | None = None,
+        source: str | None = None,
     ) -> None:
         now = time.time() if now is None else now
         self._remember_levels(found)
@@ -782,6 +795,11 @@ class WindowsMonitor:
                 self._auxiliary_seen[key] = now
             for key in list(self._auxiliary_states):
                 if key in found:
+                    continue
+                if (
+                    source is not None
+                    and self._auxiliary_states[key].get("source") != source
+                ):
                     continue
                 age = now - self._auxiliary_seen.get(key, now)
                 if age > self.EXTERNAL_KEEP:

@@ -182,6 +182,10 @@ class MonitorFactoryTests(unittest.TestCase):
         else:
             self.assertIsInstance(monitor, core.Monitor)
 
+    def test_auxiliary_sources_have_separate_refresh_rates(self):
+        self.assertEqual(windows.WindowsHidBatterySource.SCAN_INTERVAL, 5)
+        self.assertEqual(windows.WindowsBluetoothSource.SCAN_INTERVAL, 10)
+
     def test_external_device_tolerates_transient_scan_misses(self):
         class FakeSource:
             def __init__(self, states):
@@ -289,6 +293,34 @@ class MonitorFactoryTests(unittest.TestCase):
         snapshot = monitor.snapshot()["winbt:mouse"]
         self.assertFalse(snapshot["online"])
         self.assertEqual(snapshot["status"], "не найдено")
+
+    def test_auxiliary_source_update_does_not_stale_other_sources(self):
+        monitor = windows.WindowsMonitor(notify=False, history=False)
+        hid_state = make_state(
+            key="winhid:mouse",
+            kind="mouse",
+            model="HID mouse",
+            level=72,
+            source="windows-hid",
+        )
+        bt_state = make_state(
+            key="winbt:mouse",
+            kind="mouse",
+            model="Bluetooth mouse",
+            level=72,
+            source="windows-bluetooth",
+        )
+        monitor._publish_auxiliary(
+            {"winhid:mouse": hid_state, "winbt:mouse": bt_state}, now=100
+        )
+
+        monitor._publish_auxiliary(
+            {}, now=100 + monitor.EXTERNAL_OFFLINE_GRACE, source="windows-bluetooth"
+        )
+        snapshot = monitor.snapshot()
+
+        self.assertTrue(snapshot["winhid:mouse"]["online"])
+        self.assertFalse(snapshot["winbt:mouse"]["online"])
 
     def test_keyboard_remains_online_longer_after_transient_scan_misses(self):
         class FakeSource:
