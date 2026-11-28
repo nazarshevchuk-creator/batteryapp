@@ -40,6 +40,8 @@ SKIP_VIDS = {0x1D57}
 
 MCHOSE_VIDS = {0x3837, 0x5253, 0x2023, 0x41E4, 0xA8A4, 0xA8A5}
 AJAZZ_VIDS = {0x248A, 0x249A, 0x3554, 0x25A7}
+COMPX_KEYBOARD_ID = (0x3554, 0xFA09)
+XCTECH_MOUSE_ID = (0x249A, 0x5C2F)
 
 # Некоторые ревизии донглов идут с незнакомым VID, но имя производителя
 # остаётся прежним. Это спасает, когда база VID/PID отстаёт от железа.
@@ -74,7 +76,7 @@ MODEL_NAMES = {
 class Reading:
     """Один успешный ответ устройства."""
 
-    level: int
+    level: int | None
     charging: bool = False
     status: str = ""
     protocol: str = ""
@@ -385,6 +387,42 @@ def parse_ajazz_legacy(frame: bytes) -> Reading | None:
     )
 
 
+def parse_compx_battery(frame: bytes) -> Reading | None:
+    """Compx 20-byte battery reply from shared ``3554:FA09`` receivers."""
+    if len(frame) < 20 or frame[:5] != b"\x13\x4a\x01\x00\x02":
+        return None
+    if (sum(frame[:19]) & 0xFF) != frame[19]:
+        return None
+    level, state = frame[5], frame[6]
+    if level > 100 or state not in (0x01, 0x10):
+        return None
+    charging = state == 0x10
+    return Reading(
+        level=None if charging else level,
+        charging=charging,
+        status="заряжается" if charging else "",
+        protocol="compx-0x13",
+        model="Compx 2.4G keyboard receiver",
+    )
+
+
+def parse_xctech_battery(frame: bytes) -> Reading | None:
+    """XCTECH 33-byte receiver reply used by ``249A:5C2F`` mice."""
+    if len(frame) < 15 or frame[:5] != b"\x00\x10\x00\x01\x0b":
+        return None
+    device_id = frame[5:9]
+    if not all(0x20 <= byte <= 0x7E for byte in device_id):
+        return None
+    level = frame[14]
+    if level > 100:
+        return None
+    return Reading(
+        level=level,
+        protocol="xctech-0x10",
+        model=f"2.4G mouse {device_id.decode('ascii')}",
+    )
+
+
 # ---------------------------------------------------------------------------
 # Запросы к устройству
 # ---------------------------------------------------------------------------
@@ -595,6 +633,37 @@ def read_ajazz_legacy(feature_dev, input_dev) -> Reading | None:
     return None
 
 
+def read_compx_battery(dev) -> Reading | None:
+    """Read battery from the shared Compx keyboard receiver."""
+    query = bytearray(20)
+    query[0:2] = b"\x13\x4a"
+    query[19] = sum(query[:19]) & 0xFF
+    if not _write(dev, query):
+        return None
+
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline:
+        reading = parse_compx_battery(_read(dev, 20, 200))
+        if reading is not None:
+            return reading
+    return None
+
+
+def read_xctech_battery(dev) -> Reading | None:
+    """Read battery from an XCTECH mouse receiver via its 33-byte endpoint."""
+    query = bytearray(33)
+    query[1] = 0x10
+    if not _write(dev, query):
+        return None
+
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline:
+        reading = parse_xctech_battery(_read(dev, 33, 200))
+        if reading is not None:
+            return reading
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Определение типа устройства
 # ---------------------------------------------------------------------------
@@ -627,6 +696,10 @@ def _brand(info: dict) -> str | None:
     """Определяет бренд по VID/PID, а если база отстала — по имени."""
     vid = int(info.get("vendor_id") or 0)
     pid = int(info.get("product_id") or 0)
+    if (vid, pid) == COMPX_KEYBOARD_ID:
+        return "compx"
+    if (vid, pid) == XCTECH_MOUSE_ID:
+        return "xctech"
     if vid in MCHOSE_VIDS:
         return "mchose"
     if vid in AJAZZ_VIDS:
@@ -693,6 +766,13 @@ def _group_key(info: dict) -> tuple[int, int, str]:
 
 
 def _kind_hint(infos: list[dict]) -> str:
+    vid = int(infos[0].get("vendor_id") or 0)
+    pid = int(infos[0].get("product_id") or 0)
+    if (vid, pid) == COMPX_KEYBOARD_ID:
+        return "keyboard"
+    if (vid, pid) == XCTECH_MOUSE_ID:
+        return "mouse"
+
     blob = " ".join(
         str(i.get("product_string") or "") + " " + str(i.get("manufacturer_string") or "")
         for i in infos
@@ -707,8 +787,6 @@ def _kind_hint(infos: list[dict]) -> str:
         return "keyboard"
     if (0x0001, 0x0002) in usages:
         return "mouse"
-    vid = int(infos[0].get("vendor_id") or 0)
-    pid = int(infos[0].get("product_id") or 0)
     if vid == 0x41E4 or pid in MCHOSE_KEYBOARD_PIDS:
         return "keyboard"
     return "mouse"
@@ -721,6 +799,16 @@ def _protocols_for(
     pid = int(info.get("product_id") or 0)
     usage_page = int(info.get("usage_page") or 0)
     brand = brand if brand is not None else _brand(info)
+
+    if brand == "compx":
+        if usage_page == 0xFF02 and int(info.get("usage") or 0) == 0x0002:
+            return [("compx-0x13", read_compx_battery)]
+        return []
+    if brand == "xctech":
+        usage = int(info.get("usage") or 0)
+        if (usage_page, usage) in ((0xFF01, 0x0010), (0x0001, 0x0002)):
+            return [("xctech-0x10", read_xctech_battery)]
+        return []
 
     if brand == "ajazz":
         return [("ajazz-0x05", read_ajazz), ("ajazz-0x10", read_ajazz_modern)]
@@ -856,6 +944,9 @@ class VendorHidSource:
         cached = self._protocol_cache.get(key)
 
         for info in ordered:
+            protocols = _protocols_for(info, kind, brand)
+            if not protocols:
+                continue
             path = info.get("path")
             if not path:
                 continue
@@ -868,7 +959,6 @@ class VendorHidSource:
                 continue
 
             try:
-                protocols = _protocols_for(info, kind, brand)
                 if cached:
                     protocols.sort(key=lambda item: 0 if item[0] == cached else 1)
                 for name, func in protocols:
@@ -992,6 +1082,7 @@ def diagnose() -> list[str]:
                     f"ajazz-aj139-legacy: {reading.level}%"
                 )
                 continue
+        attempted = False
         for info in sorted(group, key=lambda i: -int(i.get("interface_number") or 0)):
             vid = int(info.get("vendor_id") or 0)
             pid = int(info.get("product_id") or 0)
@@ -1003,6 +1094,10 @@ def diagnose() -> list[str]:
                 f"usage={usage_page:04x}/{usage:04x} kind={kind} brand={brand} "
                 f"{product!r}"
             )
+            protocols = _protocols_for(info, kind, brand)
+            if not protocols:
+                continue
+            attempted = True
             path = info.get("path")
             if not path:
                 lines.append(head + " -> нет path")
@@ -1014,7 +1109,7 @@ def diagnose() -> list[str]:
                 lines.append(head + f" -> не открылся: {exc}")
                 continue
             try:
-                for name, func in _protocols_for(info, kind, _brand(first)):
+                for name, func in protocols:
                     try:
                         reading = func(dev)  # type: ignore[operator]
                     except Exception as exc:  # noqa: BLE001
@@ -1034,4 +1129,9 @@ def diagnose() -> list[str]:
                     dev.close()
                 except Exception:  # noqa: BLE001
                     pass
+        if not attempted:
+            lines.append(
+                f"vendor: {vid:04x}:{pid:04x} kind={kind} brand={brand} "
+                "-> подходящий HID-интерфейс не найден"
+            )
     return lines

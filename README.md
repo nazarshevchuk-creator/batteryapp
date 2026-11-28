@@ -18,7 +18,7 @@ Volt показывает заряд беспроводной мыши и кла
 
 **Linux.** Два варианта:
 
-- `volt_0.3.4_amd64.deb` — `sudo apt install ./volt_0.3.4_amd64.deb`;
+- `volt_0.3.5_amd64.deb` — `sudo apt install ./volt_0.3.5_amd64.deb`;
 - `Volt-linux-x86_64.tar.gz` — распаковать и запустить `./Volt`.
 
 В tar.gz-сборке udev-правило нужно поставить отдельно, иначе мышь Attack Shark,
@@ -141,7 +141,7 @@ python -m pip install PySide6 hidapi pyinstaller
 pyinstaller --noconfirm --clean packaging/volt.spec
 ```
 
-На Linux получится `dist/Volt`, потом `sh packaging/build_linux.sh 0.3.4 amd64`
+На Linux получится `dist/Volt`, потом `sh packaging/build_linux.sh 0.3.5 amd64`
 соберёт `.deb` и `.tar.gz`. На Windows получится `dist/Volt.exe`.
 
 GitHub Actions запускает тесты, собирает Linux и Windows, а по тегу `v*`

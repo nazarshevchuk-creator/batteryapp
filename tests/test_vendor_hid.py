@@ -29,6 +29,21 @@ def _native11_frame(level: int, charge: int = 0, flags: int = 0x01) -> bytes:
     return b"\x11" + bytes(byte ^ 0xFF for byte in payload)
 
 
+def _compx_frame(level: int, state: int = 0x01) -> bytes:
+    frame = bytearray(20)
+    frame[:7] = bytes([0x13, 0x4A, 0x01, 0x00, 0x02, level, state])
+    frame[19] = sum(frame[:19]) & 0xFF
+    return bytes(frame)
+
+
+def _xctech_frame(level: int, device_id: bytes = b"M220") -> bytes:
+    frame = bytearray(33)
+    frame[:5] = b"\x00\x10\x00\x01\x0b"
+    frame[5:9] = device_id
+    frame[14] = level
+    return bytes(frame)
+
+
 class MchoseParserTests(unittest.TestCase):
     def test_native11(self):
         reading = vendor_hid.parse_mchose_native11(_native11_frame(85, 0))
@@ -184,7 +199,45 @@ class AjazzParserTests(unittest.TestCase):
         self.assertIsNone(vendor_hid.parse_ajazz_legacy(bytes(frame)))
 
 
+class SharedReceiverParserTests(unittest.TestCase):
+    def test_compx_battery_reply(self):
+        reading = vendor_hid.parse_compx_battery(_compx_frame(64))
+        self.assertIsNotNone(reading)
+        self.assertEqual(reading.level, 64)
+        self.assertFalse(reading.charging)
+
+    def test_compx_charging_does_not_report_fake_full_level(self):
+        reading = vendor_hid.parse_compx_battery(_compx_frame(100, 0x10))
+        self.assertIsNotNone(reading)
+        self.assertIsNone(reading.level)
+        self.assertTrue(reading.charging)
+
+    def test_compx_rejects_bad_checksum(self):
+        frame = bytearray(_compx_frame(64))
+        frame[19] ^= 0xFF
+        self.assertIsNone(vendor_hid.parse_compx_battery(bytes(frame)))
+
+    def test_xctech_battery_reply(self):
+        reading = vendor_hid.parse_xctech_battery(_xctech_frame(75))
+        self.assertIsNotNone(reading)
+        self.assertEqual(reading.level, 75)
+        self.assertEqual(reading.model, "2.4G mouse M220")
+
+    def test_xctech_rejects_unknown_frame(self):
+        self.assertIsNone(vendor_hid.parse_xctech_battery(bytes(33)))
+
+
 class DeviceClassificationTests(unittest.TestCase):
+    def test_compx_receiver_is_not_classified_as_ajazz(self):
+        info = {"vendor_id": 0x3554, "product_id": 0xFA09}
+        self.assertEqual(vendor_hid._brand(info), "compx")
+        self.assertTrue(vendor_hid.is_vendor_handled(info))
+
+    def test_xctech_receiver_is_not_classified_as_ajazz(self):
+        info = {"vendor_id": 0x249A, "product_id": 0x5C2F}
+        self.assertEqual(vendor_hid._brand(info), "xctech")
+        self.assertTrue(vendor_hid.is_vendor_handled(info))
+
     def test_keyboard_by_product(self):
         infos = [{"product_string": "2.4G Wireless Keyboard", "manufacturer_string": "MCHOSE"}]
         self.assertEqual(vendor_hid._kind_hint(infos), "keyboard")
@@ -358,6 +411,72 @@ class ReportSizeTests(unittest.TestCase):
 
 
 class VendorSourceTests(unittest.TestCase):
+    def test_reads_compx_only_from_vendor_interface(self):
+        opened: list[str] = []
+        infos = [
+            {
+                "vendor_id": 0x3554,
+                "product_id": 0xFA09,
+                "product_string": "2.4G Wireless Receiver",
+                "manufacturer_string": "CX",
+                "path": b"compx-keyboard",
+                "interface_number": 1,
+                "usage_page": 0xFF02,
+                "usage": 0x0002,
+            },
+            {
+                "vendor_id": 0x3554,
+                "product_id": 0xFA09,
+                "product_string": "2.4G Wireless Receiver",
+                "manufacturer_string": "CX",
+                "path": b"compx-standard-keyboard",
+                "interface_number": 0,
+                "usage_page": 0x0001,
+                "usage": 0x0006,
+            },
+        ]
+        fake = _FakeHid(infos, b"", opened, _compx_frame(64))
+        source = vendor_hid.VendorHidSource()
+        with mock.patch.object(vendor_hid, "hid", fake):
+            states = source.poll()
+
+        self.assertEqual(len(states), 1)
+        self.assertEqual(states[0]["level"], 64)
+        self.assertEqual(opened, [b"compx-keyboard"])
+
+    def test_reads_xctech_only_from_mouse_interface(self):
+        opened: list[str] = []
+        infos = [
+            {
+                "vendor_id": 0x249A,
+                "product_id": 0x5C2F,
+                "product_string": "Wireless-Receiver",
+                "manufacturer_string": "XCTECH",
+                "path": b"xctech-keyboard",
+                "interface_number": 1,
+                "usage_page": 0x0001,
+                "usage": 0x0006,
+            },
+            {
+                "vendor_id": 0x249A,
+                "product_id": 0x5C2F,
+                "product_string": "Wireless-Receiver",
+                "manufacturer_string": "XCTECH",
+                "path": b"xctech-mouse",
+                "interface_number": 0,
+                "usage_page": 0x0001,
+                "usage": 0x0002,
+            },
+        ]
+        fake = _FakeHid(infos, b"", opened, _xctech_frame(75))
+        source = vendor_hid.VendorHidSource()
+        with mock.patch.object(vendor_hid, "hid", fake):
+            states = source.poll()
+
+        self.assertEqual(len(states), 1)
+        self.assertEqual(states[0]["level"], 75)
+        self.assertEqual(opened, [b"xctech-mouse"])
+
     def test_reads_mchose_and_skips_audio(self):
         opened: list[str] = []
         infos = [
