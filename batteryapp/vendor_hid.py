@@ -938,17 +938,18 @@ class VendorHidSource:
     """Один проход по известным 2.4G-донглам.
 
     Сканирование недешёвое (несколько feature-запросов на устройство),
-    поэтому результаты кешируются: монитор может звать ``poll()`` каждые
-    10–20 секунд, а реальный опрос идёт не чаще ``MIN_INTERVAL``.
+    поэтому результаты коротко кешируются между проходами монитора.
     """
 
     name = "vendor-hid"
-    MIN_INTERVAL = 30.0
+    MIN_INTERVAL = 5.0
+    OFFLINE_CONFIRMATION = 10.0
 
     def __init__(self, debug: bool = False):
         self.debug = debug
         self._cache: dict[str, dict] = {}
         self._last_scan = 0.0
+        self._pending_offline: dict[str, tuple[float, dict, dict]] = {}
         self._protocol_cache: dict[tuple[int, int, str], str] = {}
         self._last_summary: tuple[int, int] | None = None
 
@@ -992,8 +993,44 @@ class VendorHidSource:
                 continue
             state = self._make_state(key, group, reading)
             found[state["key"]] = state
+        self._confirm_offline(found, now)
         self._cache = found
         return [dict(state) for state in found.values()]
+
+    def _confirm_offline(self, found: dict[str, dict], now: float) -> None:
+        observed = set(found)
+        for key, (since, online_state, offline_state) in list(
+            self._pending_offline.items()
+        ):
+            if key in observed:
+                continue
+            if now - since >= self.OFFLINE_CONFIRMATION:
+                offline = dict(offline_state)
+                offline["updated"] = time.time()
+                found[key] = offline
+                self._pending_offline.pop(key, None)
+            else:
+                found[key] = dict(online_state)
+
+        for key in observed:
+            state = found[key]
+            if state.get("online", True):
+                self._pending_offline.pop(key, None)
+                continue
+
+            pending = self._pending_offline.get(key)
+            if pending is not None:
+                since, online_state, _ = pending
+                if now - since < self.OFFLINE_CONFIRMATION:
+                    found[key] = dict(online_state)
+                else:
+                    self._pending_offline.pop(key, None)
+                continue
+
+            previous = self._cache.get(key)
+            if previous and previous.get("online", True):
+                self._pending_offline[key] = (now, dict(previous), dict(state))
+                found[key] = dict(previous)
 
     def _read_group(self, key: tuple[int, int, str], group: list[dict]) -> Reading | None:
         kind = _kind_hint(group)

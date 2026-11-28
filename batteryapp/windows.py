@@ -602,7 +602,7 @@ class WindowsHidBatterySource:
 # ---------------------------------------------------------------------------
 
 class WindowsMonitor:
-    EXTERNAL_SCAN_INTERVAL = 20.0
+    EXTERNAL_SCAN_INTERVAL = 10.0
     EXTERNAL_KEEP = 3600.0
 
     def __init__(self, debug: bool = False, notify: bool = True, history: bool = True):

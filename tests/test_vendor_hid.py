@@ -579,15 +579,71 @@ class VendorSourceTests(unittest.TestCase):
             }
         ]
         away_reply = b"\x10\x02" + bytes(30)
-        fake = _FakeHid(infos, b"", opened, away_reply)
+        fake = _FakeHid(infos, b"", opened, XCTECH_UNKNOWN_MODEL_REPLY)
         source = vendor_hid.VendorHidSource()
         with mock.patch.object(vendor_hid, "hid", fake):
+            states = source.poll()
+            self.assertTrue(states[0]["online"])
+
+            fake.read_frame = away_reply
+            source._last_scan -= source.MIN_INTERVAL + 1
+            states = source.poll()
+            self.assertTrue(states[0]["online"])
+
+            pending_key = next(iter(source._pending_offline))
+            _, online_state, offline_state = source._pending_offline[pending_key]
+            source._pending_offline[pending_key] = (
+                vendor_hid.time.monotonic() - source.OFFLINE_CONFIRMATION,
+                online_state,
+                offline_state,
+            )
+            source._last_scan -= source.MIN_INTERVAL + 1
             states = source.poll()
 
         self.assertEqual(len(states), 1)
         self.assertFalse(states[0]["online"])
         self.assertIsNone(states[0]["level"])
         self.assertEqual(states[0]["status"], "мышь отключена")
+
+    def test_pending_offline_expires_if_receiver_stops_responding(self):
+        source = vendor_hid.VendorHidSource()
+        key = "vendor:mouse"
+        online = {"key": key, "online": True, "level": 73}
+        offline = {
+            "key": key,
+            "online": False,
+            "level": None,
+            "status": "мышь отключена",
+        }
+        source._cache[key] = online
+
+        found = {key: offline}
+        source._confirm_offline(found, 100)
+        self.assertTrue(found[key]["online"])
+
+        found = {}
+        source._confirm_offline(found, 109)
+        self.assertTrue(found[key]["online"])
+
+        found = {}
+        source._confirm_offline(found, 110)
+        self.assertFalse(found[key]["online"])
+
+    def test_online_reply_cancels_pending_offline(self):
+        source = vendor_hid.VendorHidSource()
+        key = "vendor:mouse"
+        online = {"key": key, "online": True, "level": 73}
+        offline = {"key": key, "online": False, "level": None}
+        source._cache[key] = online
+
+        found = {key: offline}
+        source._confirm_offline(found, 100)
+        self.assertTrue(found[key]["online"])
+
+        found = {key: online}
+        source._confirm_offline(found, 105)
+        self.assertTrue(found[key]["online"])
+        self.assertNotIn(key, source._pending_offline)
 
     def test_compx_sends_report_id_and_checksum_in_output_request(self):
         opened: list[str] = []
