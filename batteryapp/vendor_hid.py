@@ -38,8 +38,14 @@ AUDIO_IDS = {(0x046D, 0x0ACB)}
 # Xenta / Attack Shark читает отдельный драйвер в core.py, здесь не трогаем.
 SKIP_VIDS = {0x1D57}
 
-MCHOSE_VIDS = {0x3837, 0x5253, 0x2023, 0x41E4, 0xA8A5}
+MCHOSE_VIDS = {0x3837, 0x5253, 0x2023, 0x41E4, 0xA8A4, 0xA8A5}
 AJAZZ_VIDS = {0x248A, 0x249A, 0x3554, 0x25A7}
+
+# Некоторые ревизии донглов идут с незнакомым VID, но имя производителя
+# остаётся прежним. Это спасает, когда база VID/PID отстаёт от железа.
+MCHOSE_WORDS = ("mchose", "maicong", "迈从")
+AJAZZ_WORDS = ("ajazz", "黑爵")
+WIRELESS_WORDS = ("2.4g", "2.4 g", "wireless", "receiver", "dongle", "беспровод")
 # SONiX VID 0x3151 делят клавиатуры ROYUAN и мыши AJAZZ. Берём только
 # известные PID мышей, чтобы не мешать драйверу клавиатуры.
 AJAZZ_3151_PIDS = {0x4026, 0x4027, 0x4028, 0x5007, 0x5008}
@@ -412,20 +418,30 @@ def _write(dev, data: bytes) -> bool:
 
 
 def read_mchose_native11(dev) -> Reading | None:
-    for size in (65, 21):
+    # Размер обязан совпадать с тем, что принял send_feature_report: на
+    # Windows GET_FEATURE с чужим размером часто просто возвращает ошибку.
+    for size in (21, 65):
         query = bytearray([0xFF] * size)
         query[0] = 0x11
         query[1] = 0x06 ^ 0xFF
-        if not _send_feature(dev, query):
-            continue
-        time.sleep(0.25)
-        reading = parse_mchose_native11(_get_feature(dev, 0x11, 65))
-        if reading is not None:
-            return reading
-        time.sleep(1.6)
-        reading = parse_mchose_native11(_get_feature(dev, 0x11, 65))
-        if reading is not None:
-            return reading
+
+        if _send_feature(dev, query):
+            time.sleep(0.25)
+            reading = parse_mchose_native11(_get_feature(dev, 0x11, size))
+            if reading is not None:
+                return reading
+            time.sleep(1.6)
+            reading = parse_mchose_native11(_get_feature(dev, 0x11, size))
+            if reading is not None:
+                return reading
+
+        # На части прошивок 0x11 — output report, ответ приходит input-ом.
+        if _write(dev, query):
+            deadline = time.monotonic() + 1.2
+            while time.monotonic() < deadline:
+                reading = parse_mchose_native11(_read(dev, 65, 250))
+                if reading is not None:
+                    return reading
     return None
 
 
@@ -444,9 +460,15 @@ def read_mchose_hub(dev, report_id: int) -> Reading | None:
 
         if _send_feature(dev, query):
             time.sleep(0.12)
-            reading = parse_mchose_hub(_get_feature(dev, report_id, 65), report_id)
+            reading = parse_mchose_hub(_get_feature(dev, report_id, size), report_id)
             if reading is not None:
                 return reading
+            # Ответ иногда приходит отдельным input-отчётом.
+            deadline = time.monotonic() + 0.6
+            while time.monotonic() < deadline:
+                reading = parse_mchose_hub(_read(dev, 65, 200), report_id)
+                if reading is not None:
+                    return reading
 
         # Часть ресиверов принимает команду как output report, а ответ
         # присылает обычным input report.
@@ -585,14 +607,70 @@ def _device_key(info: dict) -> str:
     return f"vendor:{int(info.get('vendor_id') or 0):04x}:{int(info.get('product_id') or 0):04x}:{digest}"
 
 
+def _decode(value) -> str:
+    if isinstance(value, bytes):
+        return value.decode("utf-8", "replace")
+    return str(value or "")
+
+
+def _product(info: dict) -> str:
+    return _decode(info.get("product_string")).strip()
+
+
+def _text(info: dict) -> str:
+    return (
+        _product(info) + " " + _decode(info.get("manufacturer_string")).strip()
+    ).strip()
+
+
+def _brand(info: dict) -> str | None:
+    """Определяет бренд по VID/PID, а если база отстала — по имени."""
+    vid = int(info.get("vendor_id") or 0)
+    pid = int(info.get("product_id") or 0)
+    if vid in MCHOSE_VIDS:
+        return "mchose"
+    if vid in AJAZZ_VIDS:
+        return "ajazz"
+    if vid == 0x3151 and pid in AJAZZ_3151_PIDS:
+        return "ajazz"
+
+    text = _text(info).lower()
+    if any(word in text for word in MCHOSE_WORDS):
+        return "mchose"
+    if any(word in text for word in AJAZZ_WORDS):
+        return "ajazz"
+    return None
+
+
 def _is_known_vendor(info: dict) -> bool:
     vid = int(info.get("vendor_id") or 0)
     pid = int(info.get("product_id") or 0)
     if (vid, pid) in AUDIO_IDS or vid in SKIP_VIDS:
         return False
-    if vid in MCHOSE_VIDS or vid in AJAZZ_VIDS:
-        return True
-    return vid == 0x3151 and pid in AJAZZ_3151_PIDS
+    return _brand(info) is not None
+
+
+def _looks_generic_wireless(info: dict) -> bool:
+    """Незнакомый 2.4G-донгл мыши: пробуем известные протоколы наугад.
+
+    Клавиатуры сюда не попадают: у них чаще свой протокол, а лишние
+    запросы к HID-интерфейсу клавиатуры ни к чему.
+    """
+    vid = int(info.get("vendor_id") or 0)
+    pid = int(info.get("product_id") or 0)
+    if (vid, pid) in AUDIO_IDS or vid in SKIP_VIDS or _brand(info):
+        return False
+    text = _text(info).lower()
+    if any(word in text for word in ("keyboard", "клавиатур")):
+        return False
+    if not any(word in text for word in WIRELESS_WORDS):
+        return False
+    usage_page = int(info.get("usage_page") or 0)
+    return usage_page == 0 or usage_page >= 0xFF00
+
+
+def _is_candidate(info: dict) -> bool:
+    return _is_known_vendor(info) or _looks_generic_wireless(info)
 
 
 def is_vendor_handled(info: dict) -> bool:
@@ -636,36 +714,49 @@ def _kind_hint(infos: list[dict]) -> str:
     return "mouse"
 
 
-def _protocols_for(info: dict, kind: str) -> list[tuple[str, object]]:
+def _protocols_for(
+    info: dict, kind: str, brand: str | None = None
+) -> list[tuple[str, object]]:
     vid = int(info.get("vendor_id") or 0)
     pid = int(info.get("product_id") or 0)
     usage_page = int(info.get("usage_page") or 0)
+    brand = brand if brand is not None else _brand(info)
 
-    if vid in AJAZZ_VIDS or (vid == 0x3151 and pid in AJAZZ_3151_PIDS):
+    if brand == "ajazz":
         return [("ajazz-0x05", read_ajazz), ("ajazz-0x10", read_ajazz_modern)]
 
     protocols: list[tuple[str, object]] = []
-    if vid == 0x2023:
-        protocols.append(("mchose-a5", read_mchose_a5))
-    if vid == 0x5253 and pid == 0x1021:
-        protocols.append(("mchose-0x11", read_mchose_native11))
-    if usage_page == 0xFF01:
-        protocols.append(("mchose-gmouse", read_mchose_gmouse))
+    if brand == "mchose":
+        if vid == 0x2023:
+            protocols.append(("mchose-a5", read_mchose_a5))
+        if vid == 0x5253 and pid == 0x1021:
+            protocols.append(("mchose-0x11", read_mchose_native11))
+        if usage_page == 0xFF01:
+            protocols.append(("mchose-gmouse", read_mchose_gmouse))
 
-    if kind == "keyboard":
-        protocols += [
-            ("mchose-hub13", lambda dev: read_mchose_hub(dev, 0x13)),
-            ("mchose-hub06", lambda dev: read_mchose_hub(dev, 0x06)),
-            ("mchose-0x11", read_mchose_native11),
-            ("mchose-0x4d", read_mchose_newmouse),
-        ]
+        if kind == "keyboard":
+            protocols += [
+                ("mchose-hub13", lambda dev: read_mchose_hub(dev, 0x13)),
+                ("mchose-hub06", lambda dev: read_mchose_hub(dev, 0x06)),
+                ("mchose-0x11", read_mchose_native11),
+                ("mchose-0x4d", read_mchose_newmouse),
+            ]
+        else:
+            protocols += [
+                ("mchose-hub13", lambda dev: read_mchose_hub(dev, 0x13)),
+                ("mchose-0x11", read_mchose_native11),
+                ("mchose-0x4d", read_mchose_newmouse),
+                ("mchose-hub06", lambda dev: read_mchose_hub(dev, 0x06)),
+                ("mchose-gmouse", read_mchose_gmouse),
+            ]
     else:
+        # Незнакомый донгл: читаем те же статусы, что и у MCHOSE/AJAZZ.
+        # Все команды только запрашивают состояние.
         protocols += [
-            ("mchose-hub13", lambda dev: read_mchose_hub(dev, 0x13)),
             ("mchose-0x11", read_mchose_native11),
-            ("mchose-0x4d", read_mchose_newmouse),
+            ("mchose-hub13", lambda dev: read_mchose_hub(dev, 0x13)),
             ("mchose-hub06", lambda dev: read_mchose_hub(dev, 0x06)),
-            ("mchose-gmouse", read_mchose_gmouse),
+            ("ajazz-0x05", read_ajazz),
         ]
 
     unique: list[tuple[str, object]] = []
@@ -697,6 +788,7 @@ class VendorHidSource:
         self._cache: dict[str, dict] = {}
         self._last_scan = 0.0
         self._protocol_cache: dict[tuple[int, int, str], str] = {}
+        self._last_summary: tuple[int, int] | None = None
 
     def poll(self) -> list[dict]:
         if hid is None:
@@ -712,17 +804,24 @@ class VendorHidSource:
             log(f"vendor: enumerate не удался: {exc}")
             return [dict(state) for state in self._cache.values()]
 
+        if self.debug:
+            print(f"[vendor] hid.enumerate(): {len(infos)} устройств", flush=True)
+
         groups: dict[tuple[int, int, str], list[dict]] = {}
         for info in infos:
-            if not _is_known_vendor(info):
+            if not _is_candidate(info):
                 continue
-            product = str(info.get("product_string") or "")
-            manufacturer = str(info.get("manufacturer_string") or "")
-            if is_audio(product, manufacturer):
+            text = _text(info)
+            if is_audio(text):
                 continue
-            if any(word in product.lower() for word in ("dock", "basetta", "charging base")):
+            if any(word in text.lower() for word in ("dock", "basetta", "charging base")):
                 continue
             groups.setdefault(_group_key(info), []).append(info)
+
+        summary = (len(infos), len(groups))
+        if summary != self._last_summary:
+            self._last_summary = summary
+            log(f"vendor: HID {len(infos)} устройств, кандидатов {len(groups)}")
 
         found: dict[str, dict] = {}
         for key, group in groups.items():
@@ -737,6 +836,7 @@ class VendorHidSource:
     def _read_group(self, key: tuple[int, int, str], group: list[dict]) -> Reading | None:
         kind = _kind_hint(group)
         first = group[0]
+        brand = _brand(first)
         if (
             int(first.get("vendor_id") or 0) == 0x25A7
             and int(first.get("product_id") or 0) in (0xFA7B, 0xFA7C)
@@ -768,7 +868,7 @@ class VendorHidSource:
                 continue
 
             try:
-                protocols = _protocols_for(info, kind)
+                protocols = _protocols_for(info, kind, brand)
                 if cached:
                     protocols.sort(key=lambda item: 0 if item[0] == cached else 1)
                 for name, func in protocols:
@@ -839,7 +939,7 @@ class VendorHidSource:
         info = group[0]
         vid = int(info.get("vendor_id") or 0)
         pid = int(info.get("product_id") or 0)
-        product = str(info.get("product_string") or "").strip()
+        product = _product(info)
         model = reading.model or product or MODEL_NAMES.get((vid, pid)) or f"{vid:04x}:{pid:04x}"
         return make_state(
             key=_device_key(info),
@@ -866,20 +966,22 @@ def diagnose() -> list[str]:
     lines: list[str] = []
     groups: dict[tuple[int, int, str], list[dict]] = {}
     for info in infos:
-        if not _is_known_vendor(info):
+        if not _is_candidate(info):
             continue
-        product = str(info.get("product_string") or "")
-        manufacturer = str(info.get("manufacturer_string") or "")
-        if is_audio(product, manufacturer):
+        text = _text(info)
+        if is_audio(text):
             continue
         groups.setdefault(_group_key(info), []).append(info)
 
     if not groups:
-        lines.append("vendor: известных 2.4G-донглов не найдено")
+        lines.append(
+            f"vendor: подходящих 2.4G-донглов не найдено (всего HID: {len(infos)})"
+        )
     source = VendorHidSource()
     for key, group in groups.items():
         kind = _kind_hint(group)
         first = group[0]
+        brand = _brand(first) or "generic"
         vid = int(first.get("vendor_id") or 0)
         pid = int(first.get("product_id") or 0)
         if vid == 0x25A7 and pid in (0xFA7B, 0xFA7C):
@@ -893,12 +995,13 @@ def diagnose() -> list[str]:
         for info in sorted(group, key=lambda i: -int(i.get("interface_number") or 0)):
             vid = int(info.get("vendor_id") or 0)
             pid = int(info.get("product_id") or 0)
-            product = info.get("product_string") or ""
+            product = _product(info)
             usage_page = int(info.get("usage_page") or 0)
             usage = int(info.get("usage") or 0)
             head = (
                 f"vendor: {vid:04x}:{pid:04x} iface={info.get('interface_number')} "
-                f"usage={usage_page:04x}/{usage:04x} kind={kind} {product!r}"
+                f"usage={usage_page:04x}/{usage:04x} kind={kind} brand={brand} "
+                f"{product!r}"
             )
             path = info.get("path")
             if not path:
@@ -911,7 +1014,7 @@ def diagnose() -> list[str]:
                 lines.append(head + f" -> не открылся: {exc}")
                 continue
             try:
-                for name, func in _protocols_for(info, kind):
+                for name, func in _protocols_for(info, kind, _brand(first)):
                     try:
                         reading = func(dev)  # type: ignore[operator]
                     except Exception as exc:  # noqa: BLE001

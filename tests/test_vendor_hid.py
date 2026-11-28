@@ -224,6 +224,45 @@ class DeviceClassificationTests(unittest.TestCase):
             )
         )
 
+    def test_mchose_by_name_with_unknown_vid(self):
+        info = {
+            "vendor_id": 0x1234,
+            "product_id": 0x5678,
+            "product_string": "MCHOSE K99 Keyboard",
+            "manufacturer_string": "MCHOSE",
+        }
+        self.assertEqual(vendor_hid._brand(info), "mchose")
+        self.assertTrue(vendor_hid.is_vendor_handled(info))
+
+    def test_ajazz_by_name_with_unknown_vid(self):
+        info = {
+            "vendor_id": 0x1234,
+            "product_id": 0x5678,
+            "product_string": "AJAZZ AJ159 APEX",
+            "manufacturer_string": "AJAZZ",
+        }
+        self.assertEqual(vendor_hid._brand(info), "ajazz")
+        self.assertTrue(vendor_hid.is_vendor_handled(info))
+
+    def test_generic_wireless_mouse_is_probed_but_not_claimed(self):
+        info = {
+            "vendor_id": 0x1234,
+            "product_id": 0x5678,
+            "product_string": "2.4G Wireless Mouse",
+            "usage_page": 0xFF00,
+        }
+        self.assertTrue(vendor_hid._is_candidate(info))
+        self.assertFalse(vendor_hid.is_vendor_handled(info))
+
+    def test_generic_wireless_keyboard_is_not_probed(self):
+        info = {
+            "vendor_id": 0x1234,
+            "product_id": 0x5678,
+            "product_string": "2.4G Wireless Keyboard",
+            "usage_page": 0xFF00,
+        }
+        self.assertFalse(vendor_hid._is_candidate(info))
+
 
 class _FakeDevice:
     def __init__(
@@ -273,6 +312,49 @@ class _FakeHid:
 
     def device(self):
         return _FakeDevice(self.frame, self.opened, "", self.read_frame)
+
+
+class _SizeAwareDevice:
+    """Устройство, которое отвечает только на «свой» размер отчёта."""
+
+    def __init__(self, frames: dict[int, bytes]):
+        self.frames = frames
+        self.sent: list[bytes] = []
+
+    def send_feature_report(self, data) -> int:
+        self.sent.append(bytes(data))
+        return len(data)
+
+    def get_feature_report(self, _report_id, size):
+        if size not in self.frames:
+            raise OSError(f"wrong report size {size}")
+        return list(self.frames[size])
+
+    def write(self, _data) -> int:
+        return 0
+
+    def read(self, _size, _timeout):
+        return b""
+
+    def close(self) -> None:
+        pass
+
+
+class ReportSizeTests(unittest.TestCase):
+    def test_native11_reads_with_same_size_as_query(self):
+        frame = _native11_frame(77)
+        dev = _SizeAwareDevice({21: frame})
+        reading = vendor_hid.read_mchose_native11(dev)
+        self.assertIsNotNone(reading)
+        self.assertEqual(reading.level, 77)
+        self.assertEqual(len(dev.sent[0]), 21)
+
+    def test_hub_reads_with_same_size_as_query(self):
+        frame = bytes([0x13, 0x4A, 0x01, 0x00, 0x02, 0x33, 0x00])
+        dev = _SizeAwareDevice({21: frame})
+        reading = vendor_hid.read_mchose_hub(dev, 0x13)
+        self.assertIsNotNone(reading)
+        self.assertEqual(reading.level, 0x33)
 
 
 class VendorSourceTests(unittest.TestCase):

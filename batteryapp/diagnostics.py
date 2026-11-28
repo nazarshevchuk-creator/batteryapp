@@ -25,6 +25,15 @@ Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -like 'BTHENUM*' } | F
 }
 """
 
+POWERSHELL_PNP = r"""
+$ErrorActionPreference = "SilentlyContinue"
+Get-PnpDevice -PresentOnly | Where-Object {
+    $_.Class -in @('HIDClass', 'Mouse', 'Keyboard', 'Bluetooth')
+} | ForEach-Object {
+    "PNP | class=$($_.Class) | status=$($_.Status) | name=$($_.FriendlyName) | id=$($_.InstanceId)"
+}
+"""
+
 
 def _decode(value) -> str:
     if isinstance(value, bytes):
@@ -99,10 +108,52 @@ def _windows_bluetooth_lines() -> list[str]:
     return lines
 
 
+def _windows_pnp_lines() -> list[str]:
+    if sys.platform != "win32":
+        return []
+    try:
+        completed = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                POWERSHELL_PNP,
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=25,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return [f"PowerShell PnP: ОШИБКА ({exc})"]
+    lines = ["PowerShell PnP (HID/Mouse/Keyboard/Bluetooth):"]
+    if completed.returncode != 0:
+        lines.append(f"  код возврата {completed.returncode}")
+    text = (completed.stdout or "").strip()
+    if text:
+        lines.extend("  " + line for line in text.splitlines())
+    else:
+        lines.append("  пусто")
+    err = (completed.stderr or "").strip()
+    if err:
+        lines.append("  stderr: " + err.replace("\n", " ")[:500])
+    return lines
+
+
 def collect(monitor=None) -> str:
+    import platform
+
     lines = [
         f"Volt {__version__}",
         f"platform={sys.platform} frozen={getattr(sys, 'frozen', False)}",
+        f"release={platform.release()} version={platform.version()} "
+        f"machine={platform.machine()}",
         f"executable={sys.executable}",
         f"config={paths.CONFIG_DIR}",
         f"time={time.strftime('%Y-%m-%d %H:%M:%S')}",
@@ -118,6 +169,8 @@ def collect(monitor=None) -> str:
         lines.append(f"vendor: ошибка диагностики: {exc}")
     lines.append("")
     lines.extend(_windows_bluetooth_lines())
+    lines.append("")
+    lines.extend(_windows_pnp_lines())
     if monitor is not None:
         lines.append("")
         lines.append("Состояние монитора:")

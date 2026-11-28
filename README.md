@@ -18,7 +18,7 @@ Volt показывает заряд беспроводной мыши и кла
 
 **Linux.** Два варианта:
 
-- `volt_0.3.2_amd64.deb` — `sudo apt install ./volt_0.3.2_amd64.deb`;
+- `volt_0.3.3_amd64.deb` — `sudo apt install ./volt_0.3.3_amd64.deb`;
 - `Volt-linux-x86_64.tar.gz` — распаковать и запустить `./Volt`.
 
 В tar.gz-сборке udev-правило нужно поставить отдельно, иначе мышь Attack Shark,
@@ -78,9 +78,11 @@ sudo udevadm trigger --subsystem-match=hidraw
 - AJAZZ: статус `0x05` после опроса `0xF7`, а также `0x10` и 17-байтовый
   запрос `04` у AJ139 Pro.
 
-Все запросы только читают состояние, настройки не меняются. Если модель ещё
+Все запросы только читают состояние, настройки не меняются. Если донгл не
+опознан по VID/PID, Volt смотрит на имя производителя, а незнакомые
+беспроводные мыши пробует теми же read-only командами. Если модель всё равно
 не отвечает, пришли `diagnose.txt` из меню «⋮ → Диагностика»: в нём видно,
-какие HID-интерфейсы есть и на что они ответили.
+какие HID-интерфейсы есть, что о них знает Windows и на что они ответили.
 
 Батарея ноутбука и аудиоустройства не показываются. Если клавиатура подключена
 и кабелем, и донглом, заряд берётся с донгла, а карточка помечается как
@@ -139,7 +141,7 @@ python -m pip install PySide6 hidapi pyinstaller
 pyinstaller --noconfirm --clean packaging/volt.spec
 ```
 
-На Linux получится `dist/Volt`, потом `sh packaging/build_linux.sh 0.3.2 amd64`
+На Linux получится `dist/Volt`, потом `sh packaging/build_linux.sh 0.3.3 amd64`
 соберёт `.deb` и `.tar.gz`. На Windows получится `dist/Volt.exe`.
 
 GitHub Actions запускает тесты, собирает Linux и Windows, а по тегу `v*`
