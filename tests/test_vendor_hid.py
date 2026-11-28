@@ -36,9 +36,19 @@ COMPX_CAPTURED_CHARGING_REPLY = bytes.fromhex(
 INPHIC_CAPTURED_REPLY = bytes.fromhex(
     "001000010B4A3331358501150100560100000000000000000000000000000000D6"
 )
-XCTECH_UNKNOWN_MODEL_REPLY = bytes.fromhex(
-    "1000010b000000000000000100490100"
-) + bytes(16)
+
+
+def _xctech_checksum(frame: bytearray, report_id: bool = False) -> None:
+    start = 5 if report_id else 4
+    checksum = 32 if report_id else 31
+    frame[checksum] = sum(frame[start:checksum]) & 0xFF
+
+
+_unknown_model_reply = bytearray(
+    bytes.fromhex("1000010b000000000000000100490100") + bytes(16)
+)
+_xctech_checksum(_unknown_model_reply)
+XCTECH_UNKNOWN_MODEL_REPLY = bytes(_unknown_model_reply)
 
 
 def _xctech_frame(
@@ -51,6 +61,7 @@ def _xctech_frame(
     frame[13] = int(charging)
     frame[14] = level
     frame[15] = 0x01
+    _xctech_checksum(frame, report_id=True)
     return bytes(frame)
 
 
@@ -266,9 +277,26 @@ class SharedReceiverParserTests(unittest.TestCase):
         self.assertEqual(reading.level, 75)
         self.assertTrue(reading.charging)
 
-    def test_receiver33_rejects_invalid_online_state(self):
+    def test_receiver33_marks_unlinked_mouse_offline(self):
         frame = bytearray(_xctech_frame(75))
         frame[15] = 0
+        _xctech_checksum(frame, report_id=True)
+        reading = vendor_hid.parse_xctech_battery(bytes(frame))
+        self.assertIsNotNone(reading)
+        self.assertIsNone(reading.level)
+        self.assertFalse(reading.online)
+
+    def test_receiver33_marks_mouse_away_offline(self):
+        frame = bytearray(32)
+        frame[:2] = b"\x10\x02"
+        reading = vendor_hid.parse_xctech_battery(bytes(frame))
+        self.assertIsNotNone(reading)
+        self.assertIsNone(reading.level)
+        self.assertFalse(reading.online)
+
+    def test_receiver33_rejects_bad_checksum(self):
+        frame = bytearray(_xctech_frame(75))
+        frame[32] ^= 0xFF
         self.assertIsNone(vendor_hid.parse_xctech_battery(bytes(frame)))
 
     def test_receiver33_rejects_unknown_frame(self):
@@ -536,6 +564,31 @@ class VendorSourceTests(unittest.TestCase):
         self.assertEqual(states[0]["model"], "2.4G mouse")
         self.assertEqual(opened, [b"xctech-report-interface"])
 
+    def test_receiver33_exposes_mouse_away_as_offline_state(self):
+        opened: list[str] = []
+        infos = [
+            {
+                "vendor_id": 0x249A,
+                "product_id": 0x5C2F,
+                "product_string": "Wireless-Receiver",
+                "manufacturer_string": "XCTECH",
+                "path": b"xctech-report-interface",
+                "interface_number": 2,
+                "usage_page": 0x0001,
+                "usage": 0x0000,
+            }
+        ]
+        away_reply = b"\x10\x02" + bytes(30)
+        fake = _FakeHid(infos, b"", opened, away_reply)
+        source = vendor_hid.VendorHidSource()
+        with mock.patch.object(vendor_hid, "hid", fake):
+            states = source.poll()
+
+        self.assertEqual(len(states), 1)
+        self.assertFalse(states[0]["online"])
+        self.assertIsNone(states[0]["level"])
+        self.assertEqual(states[0]["status"], "мышь отключена")
+
     def test_compx_sends_report_id_and_checksum_in_output_request(self):
         opened: list[str] = []
         dev = _FakeDevice(b"", opened, "", COMPX_CAPTURED_REPLY)
@@ -582,7 +635,9 @@ class VendorSourceTests(unittest.TestCase):
         self.assertEqual(dev.sent, [bytes([0, 0x10] + [0] * 31)])
         self.assertIn("tx#1=33/33", trace)
         self.assertTrue(any(item.startswith("rx(33)=") for item in trace))
-        self.assertIn("decoded=2.4G mouse J315 level=86 charging=False", trace)
+        self.assertIn(
+            "decoded=2.4G mouse J315 level=86 charging=False online=True", trace
+        )
 
     def test_receiver33_retries_after_empty_first_read(self):
         class DelayedDevice(_FakeDevice):

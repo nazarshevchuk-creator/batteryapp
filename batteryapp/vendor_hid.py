@@ -74,13 +74,14 @@ MODEL_NAMES = {
 
 @dataclass
 class Reading:
-    """Один успешный ответ устройства."""
+    """Декодированный ответ устройства или ресивера."""
 
     level: int | None
     charging: bool = False
     status: str = ""
     protocol: str = ""
     model: str | None = None
+    online: bool = True
 
 
 # ---------------------------------------------------------------------------
@@ -407,16 +408,12 @@ def parse_compx_battery(frame: bytes) -> Reading | None:
 
 
 def parse_xctech_battery(frame: bytes) -> Reading | None:
-    """Parse the 32-byte 0x10 reply, including responses with no model ID."""
+    """Parse the 32-byte 0x10 reply, including the receiver's offline states."""
     if len(frame) == 33 and frame[0] == 0:
         frame = frame[1:]
-    if (
-        len(frame) != 32
-        or frame[:4] != b"\x10\x00\x01\x0b"
-        or frame[12] not in (0, 1)
-        or frame[14] != 1
-    ):
+    if len(frame) != 32 or frame[0] != 0x10:
         return None
+
     device_id = frame[4:8]
     if device_id == bytes(4):
         model = "2.4G mouse"
@@ -429,15 +426,45 @@ def parse_xctech_battery(frame: bytes) -> Reading | None:
     ):
         model = f"2.4G mouse {device_id.decode('ascii')}"
     else:
+        model = None
+
+    if frame[1] == 2:
+        return Reading(
+            level=None,
+            status="мышь отключена",
+            protocol="xctech-0x10",
+            model=model or "2.4G mouse",
+            online=False,
+        )
+    if (
+        frame[:4] != b"\x10\x00\x01\x0b"
+        or frame[12] not in (0, 1, 2)
+        or (sum(frame[4:31]) & 0xFF) != frame[31]
+    ):
         return None
+
+    if frame[14] == 0:
+        return Reading(
+            level=None,
+            status="мышь отключена",
+            protocol="xctech-0x10",
+            model=model,
+            online=False,
+        )
+    if frame[14] != 1:
+        return None
+    if model is None:
+        return None
+
     level = frame[13]
-    if not 1 <= level <= 100:
+    if not 0 <= level <= 100:
         return None
     charging = frame[12] == 1
+    status = "заряжается" if charging else "заряжена" if frame[12] == 2 else ""
     return Reading(
         level=level,
         charging=charging,
-        status="заряжается" if charging else "",
+        status=status,
         protocol="xctech-0x10",
         model=model,
     )
@@ -694,7 +721,7 @@ def read_xctech_battery(dev, trace: list[str] | None = None) -> Reading | None:
                     if trace is not None:
                         trace.append(
                             f"decoded={reading.model} level={reading.level} "
-                            f"charging={reading.charging}"
+                            f"charging={reading.charging} online={reading.online}"
                         )
                     return reading
                 if frame and trace is not None and len(trace) < 6:
@@ -1084,7 +1111,7 @@ class VendorHidSource:
             model=model,
             level=reading.level,
             charging=reading.charging,
-            online=True,
+            online=reading.online,
             status=reading.status,
             source=self.name,
             native=reading.protocol,
