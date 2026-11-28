@@ -739,7 +739,14 @@ def read_xctech_battery(dev, trace: list[str] | None = None) -> Reading | None:
 # ---------------------------------------------------------------------------
 
 def _device_key(info: dict) -> str:
-    raw = info.get("serial_number") or info.get("path") or ""
+    # HID paths can change when a receiver re-enumerates after a channel switch.
+    # Prefer the same stable identity used to group its interfaces.
+    raw = (
+        info.get("serial_number")
+        or info.get("product_string")
+        or info.get("path")
+        or ""
+    )
     if isinstance(raw, bytes):
         raw = raw.decode("utf-8", "replace")
     digest = hashlib.sha1(str(raw).encode("utf-8", "replace")).hexdigest()[:16]

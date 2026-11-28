@@ -488,6 +488,23 @@ class ReportSizeTests(unittest.TestCase):
 
 
 class VendorSourceTests(unittest.TestCase):
+    def test_device_key_survives_receiver_path_change(self):
+        first = {
+            "vendor_id": 0x249A,
+            "product_id": 0x5C2F,
+            "product_string": "Wireless-Receiver",
+            "path": b"old-interface-path",
+        }
+        after_channel_switch = {
+            **first,
+            "path": b"new-interface-path",
+        }
+
+        self.assertEqual(
+            vendor_hid._device_key(first),
+            vendor_hid._device_key(after_channel_switch),
+        )
+
     def test_reads_independent_receivers_concurrently(self):
         infos = [
             {
