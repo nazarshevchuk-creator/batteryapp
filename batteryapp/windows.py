@@ -27,6 +27,7 @@ except ImportError:  # на Linux модуль нужен только для т
 from .core import (
     MOUSE_MODELS,
     DeviceState,
+    EXTERNAL_OFFLINE_GRACE,
     HistoryStore,
     HidrawInfo,
     KbReading,
@@ -694,9 +695,12 @@ class WindowsMonitor:
             for key in list(self._external):
                 if key in found:
                     continue
-                if now - self._external_seen.get(key, now) > self.EXTERNAL_KEEP:
+                age = now - self._external_seen.get(key, now)
+                if age > self.EXTERNAL_KEEP:
                     del self._external[key]
                     self._external_seen.pop(key, None)
+                    continue
+                if age < EXTERNAL_OFFLINE_GRACE:
                     continue
                 stale = dict(self._external[key])
                 stale["online"] = False

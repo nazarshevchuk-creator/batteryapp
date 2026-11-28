@@ -8,6 +8,7 @@ import unittest
 from unittest import mock
 
 from batteryapp import core, windows
+from batteryapp.sources import make_state
 
 
 class _FakeDevice:
@@ -179,6 +180,59 @@ class MonitorFactoryTests(unittest.TestCase):
             self.assertIsInstance(monitor, windows.WindowsMonitor)
         else:
             self.assertIsInstance(monitor, core.Monitor)
+
+    def test_external_device_tolerates_transient_scan_misses(self):
+        class FakeSource:
+            def __init__(self, states):
+                self.states = states
+
+            def poll(self):
+                return list(self.states)
+
+        monitor = windows.WindowsMonitor(notify=False, history=False)
+        source = FakeSource(
+            [
+                make_state(
+                    key="vendor:mouse",
+                    kind="mouse",
+                    model="2.4G mouse",
+                    level=72,
+                    source="test",
+                )
+            ]
+        )
+        monitor.sources = [source]
+        with (
+            mock.patch.object(windows, "save_last_known", lambda *a, **kw: None),
+            mock.patch.object(windows.time, "time", return_value=100),
+        ):
+            monitor.scan_sources()
+
+        source.states = []
+        with (
+            mock.patch.object(windows, "save_last_known", lambda *a, **kw: None),
+            mock.patch.object(
+                windows.time,
+                "time",
+                return_value=100 + core.EXTERNAL_OFFLINE_GRACE - 1,
+            ),
+        ):
+            monitor.scan_sources()
+        self.assertTrue(monitor._external["vendor:mouse"]["online"])
+
+        with (
+            mock.patch.object(windows, "save_last_known", lambda *a, **kw: None),
+            mock.patch.object(
+                windows.time,
+                "time",
+                return_value=100 + core.EXTERNAL_OFFLINE_GRACE,
+            ),
+        ):
+            monitor.scan_sources()
+        self.assertFalse(monitor._external["vendor:mouse"]["online"])
+        self.assertEqual(
+            monitor._external["vendor:mouse"]["status"], "не найдено"
+        )
 
 
 if __name__ == "__main__":

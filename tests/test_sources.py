@@ -242,33 +242,68 @@ class MonitorExternalTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def test_external_device_appears_and_goes_offline(self):
+    def test_external_device_tolerates_transient_scan_misses(self):
         monitor = self.core.Monitor(notify=False, history=False)
-        source = FakeSource(
-            [
-                sources.make_state(
-                    key="power:x",
-                    kind="mouse",
-                    model="MX Master 3",
-                    level=64,
-                    source="test",
-                )
-            ]
+        state = sources.make_state(
+            key="power:x",
+            kind="mouse",
+            model="MX Master 3",
+            level=64,
+            source="test",
         )
+        source = FakeSource([state])
         monitor.sources = [source]
-        monitor.scan_sources()
-
-        snap = monitor.snapshot()
-        self.assertIn("power:x", snap)
-        self.assertEqual(snap["power:x"]["level"], 64)
-        self.assertTrue(snap["power:x"]["online"])
+        with mock.patch.object(self.core.time, "time", return_value=100):
+            monitor.scan_sources()
 
         source.states = []
-        monitor.scan_sources()
+        with mock.patch.object(
+            self.core.time,
+            "time",
+            return_value=100 + self.core.EXTERNAL_OFFLINE_GRACE - 1,
+        ):
+            monitor.scan_sources()
+
+        snap = monitor.snapshot()
+        self.assertTrue(snap["power:x"]["online"])
+
+        source.states = [
+            sources.make_state(
+                key="power:x",
+                kind="mouse",
+                model="MX Master 3",
+                level=63,
+                source="test",
+            )
+        ]
+        with mock.patch.object(
+            self.core.time, "time", return_value=100 + self.core.EXTERNAL_OFFLINE_GRACE
+        ):
+            monitor.scan_sources()
+
         snap = monitor.snapshot()
         self.assertIn("power:x", snap)
+        self.assertTrue(snap["power:x"]["online"])
+        self.assertEqual(snap["power:x"]["level"], 63)
+
+        source.states = []
+        with mock.patch.object(
+            self.core.time,
+            "time",
+            return_value=100 + 2 * self.core.EXTERNAL_OFFLINE_GRACE - 1,
+        ):
+            monitor.scan_sources()
+        self.assertTrue(monitor.snapshot()["power:x"]["online"])
+
+        with mock.patch.object(
+            self.core.time,
+            "time",
+            return_value=100 + 2 * self.core.EXTERNAL_OFFLINE_GRACE,
+        ):
+            monitor.scan_sources()
+        snap = monitor.snapshot()
         self.assertFalse(snap["power:x"]["online"])
-        self.assertEqual(snap["power:x"]["level"], 64)
+        self.assertEqual(snap["power:x"]["level"], 63)
         self.assertEqual(snap["power:x"]["status"], "не найдено")
 
     def test_last_known_fills_missing_level(self):

@@ -827,6 +827,9 @@ class Notifier:
 # Общий монитор
 # ---------------------------------------------------------------------------
 
+EXTERNAL_OFFLINE_GRACE = 90.0
+
+
 class Monitor:
     """Собирает состояния: vendor-драйверы + стандартные источники Linux."""
 
@@ -910,9 +913,12 @@ class Monitor:
             for key in list(self._external):
                 if key in found:
                     continue
-                if now - self._external_seen.get(key, now) > self.EXTERNAL_KEEP:
+                age = now - self._external_seen.get(key, now)
+                if age > self.EXTERNAL_KEEP:
                     del self._external[key]
                     self._external_seen.pop(key, None)
+                    continue
+                if age < EXTERNAL_OFFLINE_GRACE:
                     continue
                 stale = dict(self._external[key])
                 stale["online"] = False
