@@ -601,9 +601,11 @@ class WindowsHidBatterySource:
 # ---------------------------------------------------------------------------
 
 class WindowsMonitor:
-    EXTERNAL_SCAN_INTERVAL = 10.0
-    BLUETOOTH_SCAN_INTERVAL = 30.0
+    EXTERNAL_SCAN_INTERVAL = 5.0
+    AUXILIARY_SCAN_INTERVAL = 30.0
     EXTERNAL_OFFLINE_GRACE = 20.0
+    MOUSE_OFFLINE_GRACE = 10.0
+    KEYBOARD_OFFLINE_GRACE = 30.0
     EXTERNAL_KEEP = 3600.0
 
     def __init__(self, debug: bool = False, notify: bool = True, history: bool = True):
@@ -611,22 +613,24 @@ class WindowsMonitor:
         self.keyboard = WindowsKeyboardReader(debug=debug)
         self.notifier = Notifier() if notify else None
         self.history = HistoryStore() if history else None
-        self.bluetooth_source = WindowsBluetoothSource()
         self.sources = [
             VendorHidSource(debug=debug),
+        ]
+        self.auxiliary_sources = [
             WindowsHidBatterySource(),
+            WindowsBluetoothSource(),
         ]
         self._external: dict[str, dict] = {}
         self._external_seen: dict[str, float] = {}
-        self._bluetooth_states: dict[str, dict] = {}
-        self._bluetooth_seen: dict[str, float] = {}
+        self._auxiliary_states: dict[str, dict] = {}
+        self._auxiliary_seen: dict[str, float] = {}
         self._external_lock = threading.Lock()
-        self._bluetooth_lock = threading.Lock()
+        self._auxiliary_lock = threading.Lock()
         self._scan_lock = threading.Lock()
         self._last_known_lock = threading.Lock()
         self._scan_stop = threading.Event()
         self._scan_thread: threading.Thread | None = None
-        self._bluetooth_thread: threading.Thread | None = None
+        self._auxiliary_thread: threading.Thread | None = None
         self._last_known = load_last_known()
         self._logged_external: set[str] = set()
 
@@ -638,11 +642,11 @@ class WindowsMonitor:
             scan_running = True
         else:
             scan_running = False
-        if self._bluetooth_thread and self._bluetooth_thread.is_alive():
-            bluetooth_running = True
+        if self._auxiliary_thread and self._auxiliary_thread.is_alive():
+            auxiliary_running = True
         else:
-            bluetooth_running = False
-        if scan_running and bluetooth_running:
+            auxiliary_running = False
+        if scan_running and auxiliary_running:
             return
         self._scan_stop.clear()
         if not scan_running:
@@ -650,19 +654,19 @@ class WindowsMonitor:
                 target=self._scan_loop, name="win-battery-sources", daemon=True
             )
             self._scan_thread.start()
-        if not bluetooth_running:
-            self._bluetooth_thread = threading.Thread(
-                target=self._bluetooth_loop,
-                name="win-bluetooth-battery",
+        if not auxiliary_running:
+            self._auxiliary_thread = threading.Thread(
+                target=self._auxiliary_loop,
+                name="win-auxiliary-battery-sources",
                 daemon=True,
             )
-            self._bluetooth_thread.start()
+            self._auxiliary_thread.start()
 
     def stop(self) -> None:
         self.mouse.stop()
         self.keyboard.stop()
         self._scan_stop.set()
-        for thread in (self._scan_thread, self._bluetooth_thread):
+        for thread in (self._scan_thread, self._auxiliary_thread):
             if thread:
                 thread.join(timeout=5)
         if self.history is not None:
@@ -676,14 +680,19 @@ class WindowsMonitor:
                 log(f"win-sources: ошибка сканирования: {exc}")
             self._scan_stop.wait(self.EXTERNAL_SCAN_INTERVAL)
 
-    def _bluetooth_loop(self) -> None:
+    def _auxiliary_loop(self) -> None:
         while not self._scan_stop.is_set():
+            states: list[dict] = []
+            for source in self.auxiliary_sources:
+                try:
+                    states.extend(source.poll())
+                except Exception as exc:  # noqa: BLE001
+                    log(f"win-sources: {source.name}: {exc}")
             try:
-                states = merge_states(self.bluetooth_source.poll())
-                self._publish_bluetooth(states)
+                self._publish_auxiliary(merge_states(states))
             except Exception as exc:  # noqa: BLE001
-                log(f"win-bluetooth: ошибка сканирования: {exc}")
-            self._scan_stop.wait(self.BLUETOOTH_SCAN_INTERVAL)
+                log(f"win-sources: auxiliary scan failed: {exc}")
+            self._scan_stop.wait(self.AUXILIARY_SCAN_INTERVAL)
 
     def scan_sources(self) -> None:
         with self._scan_lock:
@@ -724,9 +733,18 @@ class WindowsMonitor:
                     del self._external[key]
                     self._external_seen.pop(key, None)
                     continue
-                if age < self.EXTERNAL_OFFLINE_GRACE:
+                state = self._external[key]
+                kind = state.get("kind")
+                grace = (
+                    self.MOUSE_OFFLINE_GRACE
+                    if kind == "mouse"
+                    else self.KEYBOARD_OFFLINE_GRACE
+                    if kind == "keyboard"
+                    else self.EXTERNAL_OFFLINE_GRACE
+                )
+                if age < grace:
                     continue
-                stale = dict(self._external[key])
+                stale = dict(state)
                 stale["online"] = False
                 stale["charging"] = False
                 stale["status"] = "не найдено"
@@ -753,39 +771,39 @@ class WindowsMonitor:
                     self._last_known[key] = level
                     save_last_known(key, level)
 
-    def _publish_bluetooth(
+    def _publish_auxiliary(
         self, found: dict[str, dict], now: float | None = None
     ) -> None:
         now = time.time() if now is None else now
         self._remember_levels(found)
-        with self._bluetooth_lock:
+        with self._auxiliary_lock:
             for key, state in found.items():
-                self._bluetooth_states[key] = state
-                self._bluetooth_seen[key] = now
-            for key in list(self._bluetooth_states):
+                self._auxiliary_states[key] = state
+                self._auxiliary_seen[key] = now
+            for key in list(self._auxiliary_states):
                 if key in found:
                     continue
-                age = now - self._bluetooth_seen.get(key, now)
+                age = now - self._auxiliary_seen.get(key, now)
                 if age > self.EXTERNAL_KEEP:
-                    del self._bluetooth_states[key]
-                    self._bluetooth_seen.pop(key, None)
+                    del self._auxiliary_states[key]
+                    self._auxiliary_seen.pop(key, None)
                     continue
                 if age < self.EXTERNAL_OFFLINE_GRACE:
                     continue
-                stale = dict(self._bluetooth_states[key])
+                stale = dict(self._auxiliary_states[key])
                 stale["online"] = False
                 stale["charging"] = False
                 stale["status"] = "не найдено"
                 stale["updated"] = now
-                self._bluetooth_states[key] = stale
+                self._auxiliary_states[key] = stale
 
     def snapshot(self) -> dict:
         snap = {"mouse": self.mouse.snapshot(), "keyboard": self.keyboard.snapshot()}
         with self._external_lock:
             external = [dict(state) for state in self._external.values()]
-        with self._bluetooth_lock:
-            bluetooth = [dict(state) for state in self._bluetooth_states.values()]
-        for key, state in merge_states(external + bluetooth).items():
+        with self._auxiliary_lock:
+            auxiliary = [dict(state) for state in self._auxiliary_states.values()]
+        for key, state in merge_states(external + auxiliary).items():
             snap[key] = state
         return snap
 

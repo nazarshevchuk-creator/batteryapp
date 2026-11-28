@@ -215,7 +215,7 @@ class MonitorFactoryTests(unittest.TestCase):
             mock.patch.object(
                 windows.time,
                 "time",
-                return_value=100 + monitor.EXTERNAL_OFFLINE_GRACE - 1,
+                return_value=100 + monitor.MOUSE_OFFLINE_GRACE - 1,
             ),
         ):
             monitor.scan_sources()
@@ -226,7 +226,7 @@ class MonitorFactoryTests(unittest.TestCase):
             mock.patch.object(
                 windows.time,
                 "time",
-                return_value=100 + monitor.EXTERNAL_OFFLINE_GRACE,
+                return_value=100 + monitor.MOUSE_OFFLINE_GRACE,
             ),
         ):
             monitor.scan_sources()
@@ -273,7 +273,7 @@ class MonitorFactoryTests(unittest.TestCase):
                 thread.join(timeout=2)
         self.assertFalse(thread.is_alive())
 
-    def test_bluetooth_source_states_expire_independently(self):
+    def test_auxiliary_source_states_expire_independently(self):
         monitor = windows.WindowsMonitor(notify=False, history=False)
         state = make_state(
             key="winbt:mouse",
@@ -282,13 +282,61 @@ class MonitorFactoryTests(unittest.TestCase):
             level=72,
             source="windows-bluetooth",
         )
-        monitor._publish_bluetooth({"winbt:mouse": state}, now=100)
+        monitor._publish_auxiliary({"winbt:mouse": state}, now=100)
         self.assertTrue(monitor.snapshot()["winbt:mouse"]["online"])
 
-        monitor._publish_bluetooth({}, now=100 + monitor.EXTERNAL_OFFLINE_GRACE)
+        monitor._publish_auxiliary({}, now=100 + monitor.EXTERNAL_OFFLINE_GRACE)
         snapshot = monitor.snapshot()["winbt:mouse"]
         self.assertFalse(snapshot["online"])
         self.assertEqual(snapshot["status"], "не найдено")
+
+    def test_keyboard_remains_online_longer_after_transient_scan_misses(self):
+        class FakeSource:
+            def __init__(self, state):
+                self.states = [state]
+
+            def poll(self):
+                return list(self.states)
+
+        monitor = windows.WindowsMonitor(notify=False, history=False)
+        source = FakeSource(
+            make_state(
+                key="vendor:keyboard",
+                kind="keyboard",
+                model="2.4G keyboard",
+                level=72,
+                source="test",
+            )
+        )
+        monitor.sources = [source]
+        with (
+            mock.patch.object(windows, "save_last_known", lambda *a, **kw: None),
+            mock.patch.object(windows.time, "time", return_value=100),
+        ):
+            monitor.scan_sources()
+
+        source.states = []
+        with (
+            mock.patch.object(windows, "save_last_known", lambda *a, **kw: None),
+            mock.patch.object(
+                windows.time,
+                "time",
+                return_value=100 + monitor.MOUSE_OFFLINE_GRACE,
+            ),
+        ):
+            monitor.scan_sources()
+        self.assertTrue(monitor._external["vendor:keyboard"]["online"])
+
+        with (
+            mock.patch.object(windows, "save_last_known", lambda *a, **kw: None),
+            mock.patch.object(
+                windows.time,
+                "time",
+                return_value=100 + monitor.KEYBOARD_OFFLINE_GRACE,
+            ),
+        ):
+            monitor.scan_sources()
+        self.assertFalse(monitor._external["vendor:keyboard"]["online"])
 
 
 if __name__ == "__main__":

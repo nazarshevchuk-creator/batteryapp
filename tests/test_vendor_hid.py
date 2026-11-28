@@ -622,11 +622,13 @@ class VendorSourceTests(unittest.TestCase):
         self.assertTrue(found[key]["online"])
 
         found = {}
-        source._confirm_offline(found, 109)
+        source._confirm_offline(
+            found, 100 + source.OFFLINE_CONFIRMATION - 1
+        )
         self.assertTrue(found[key]["online"])
 
         found = {}
-        source._confirm_offline(found, 110)
+        source._confirm_offline(found, 100 + source.OFFLINE_CONFIRMATION)
         self.assertFalse(found[key]["online"])
 
     def test_online_reply_cancels_pending_offline(self):
