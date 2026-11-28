@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "volt-battery"
-version = "0.4.7"
+version = "0.4.8"
 description = "Заряд беспроводных мышей и клавиатур: Linux и Windows"
 readme = "README.md"
 requires-python = ">=3.10"

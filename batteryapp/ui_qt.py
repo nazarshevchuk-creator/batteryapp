@@ -270,7 +270,7 @@ def gauge_color(level: int | None, charging: bool, online: bool) -> QColor:
         return ACCENT_COLOR
     if not online:
         return OFF_COLOR
-    if level is not None and level <= 10:
+    if level is not None and level <= 15:
         return LOW_COLOR
     if level is not None and level <= 30:
         return WARN_COLOR
@@ -693,7 +693,7 @@ class DeviceCard(QFrame):
         self.setProperty("charging", "true" if charging else "false")
         self.setProperty(
             "low",
-            "true" if level is not None and level <= 10 and not charging else "false",
+            "true" if level is not None and level <= 15 and not charging else "false",
         )
         _repolish(self)
 

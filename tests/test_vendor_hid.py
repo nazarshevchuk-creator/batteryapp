@@ -574,16 +574,62 @@ class VendorSourceTests(unittest.TestCase):
                 vendor_hid,
                 "_protocols_for",
                 return_value=[
-                    ("known-protocol", lambda _dev: None),
+                    ("known-protocol", lambda _dev: vendor_hid.Reading(82)),
                     ("fallback-protocol", fallback),
                 ],
             ),
         ):
             reading = source._read_group(key, group)
 
-        self.assertIsNone(reading)
+        self.assertIsNotNone(reading)
+        self.assertEqual(reading.level, 82)
         self.assertEqual(opened, [b"working-interface"])
         fallback.assert_not_called()
+
+    def test_cached_protocol_miss_invalidates_cache_and_falls_back(self):
+        opened: list[str] = []
+        group = [
+            {
+                "vendor_id": 0x248A,
+                "product_id": 0x1234,
+                "product_string": "AJAZZ Wireless Receiver",
+                "path": b"other-interface",
+                "usage_page": 0xFF00,
+                "interface_number": 0,
+            },
+            {
+                "vendor_id": 0x248A,
+                "product_id": 0x1234,
+                "product_string": "AJAZZ Wireless Receiver",
+                "path": b"working-interface",
+                "usage_page": 0xFF00,
+                "interface_number": 1,
+            },
+        ]
+        fake = _FakeHid([], b"", opened)
+        source = vendor_hid.VendorHidSource()
+        key = vendor_hid._group_key(group[0])
+        source._protocol_cache[key] = (b"working-interface", "stale-protocol")
+        with (
+            mock.patch.object(vendor_hid, "hid", fake),
+            mock.patch.object(
+                vendor_hid,
+                "_protocols_for",
+                side_effect=lambda info, _kind, _brand: (
+                    [("stale-protocol", lambda _dev: None)]
+                    if info["path"] == b"working-interface"
+                    else [("fallback-protocol", lambda _dev: vendor_hid.Reading(75))]
+                ),
+            ),
+        ):
+            reading = source._read_group(key, group)
+
+        self.assertIsNotNone(reading)
+        self.assertEqual(reading.level, 75)
+        self.assertEqual(
+            source._protocol_cache[key],
+            (b"other-interface", "fallback-protocol"),
+        )
 
     def test_reads_compx_only_from_vendor_interface(self):
         opened: list[str] = []

@@ -1090,10 +1090,11 @@ class VendorHidSource:
                     ),
                     None,
                 )
-                if cached_protocol is not None:
-                    return self._read_protocols(
-                        key, cached_info, [cached_protocol]
-                    )
+                reading = self._read_protocols(
+                    key, cached_info, [cached_protocol]
+                )
+                if reading is not None:
+                    return reading
             self._protocol_cache.pop(key, None)
 
         for info in ordered:

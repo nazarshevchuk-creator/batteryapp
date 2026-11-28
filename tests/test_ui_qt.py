@@ -38,6 +38,8 @@ class UiLogicTests(unittest.TestCase):
 
     def test_gauge_colors(self):
         self.assertEqual(ui_qt.gauge_color(10, False, True).name(), "#e01c24")
+        self.assertEqual(ui_qt.gauge_color(15, False, True).name(), "#e01c24")
+        self.assertEqual(ui_qt.gauge_color(16, False, True).name(), "#f5a623")
         self.assertEqual(ui_qt.gauge_color(30, False, True).name(), "#f5a623")
         self.assertEqual(ui_qt.gauge_color(80, False, True).name(), "#2fc27d")
         self.assertEqual(ui_qt.gauge_color(80, True, True).name(), "#6b6fff")
