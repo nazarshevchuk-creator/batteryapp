@@ -18,7 +18,7 @@ BT_KEY = "{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2"
 
 POWERSHELL_DUMP = r"""
 $ErrorActionPreference = "SilentlyContinue"
-Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -like 'BTHENUM*' } | ForEach-Object {
+Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -like 'BTH*' } | ForEach-Object {
     $prop = Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName '""" + BT_KEY + r"""'
     $battery = if ($prop -and $null -ne $prop.Data) { $prop.Data } else { "-" }
     "BT | class=$($_.Class) | battery=$battery | name=$($_.FriendlyName) | id=$($_.InstanceId)"

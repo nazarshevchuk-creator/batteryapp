@@ -78,6 +78,25 @@ jobs:
         run: python -c "import batteryapp, batteryapp.windows, batteryapp.ui_qt; print('imports ok')"
       - name: Build executable
         run: pyinstaller --noconfirm --clean packaging/volt.spec
+      - name: Smoke test packaged Windows executable
+        shell: pwsh
+        run: |
+          $exe = Join-Path $PWD "dist\Volt.exe"
+          $process = Start-Process -FilePath $exe -ArgumentList @("--diagnose", "--no-notify") -Wait -PassThru
+          if ($process.ExitCode -ne 0) {
+            throw "Volt.exe --diagnose exited with $($process.ExitCode)"
+          }
+          $reportPath = Join-Path $env:APPDATA "Volt\diagnose.txt"
+          if (!(Test-Path $reportPath)) {
+            throw "Volt.exe did not create diagnose.txt"
+          }
+          $report = Get-Content $reportPath -Raw
+          if ($report -match "hid: НЕ ИМПОРТИРУЕТСЯ") {
+            throw "The packaged executable cannot import hidapi"
+          }
+          if ($report -notmatch "hid.enumerate\(\): \d+ устройств") {
+            throw "The packaged executable could not enumerate HID devices"
+          }
       - name: Package zip
         shell: pwsh
         run: |

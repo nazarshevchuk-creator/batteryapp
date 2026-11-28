@@ -4,7 +4,7 @@
 
 * мышь Xenta/Attack Shark (1d57:fa60) — пассивные input-репорты;
 * клавиатура Rongyuan (3151:*) — read-only feature report 0xF7;
-* Bluetooth-устройства — свойство PnP ``Bluetooth Battery`` через PowerShell;
+* Bluetooth Classic и BLE — свойство PnP ``System.Devices.BatteryLife``;
 * HID-устройства со стандартной battery-коллекцией — best-effort.
 
 Аудиоустройства (включая G435) отфильтровываются до открытия.
@@ -54,7 +54,7 @@ BLUETOOTH_BATTERY_KEY = "{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2"
 POWERSHELL_SCRIPT = r"""
 $ErrorActionPreference = "SilentlyContinue"
 $items = @()
-Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -like 'BTHENUM*' } | ForEach-Object {
+Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -like 'BTH*' } | ForEach-Object {
     $prop = Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName '""" + BLUETOOTH_BATTERY_KEY + r"""'
     if ($prop -and $null -ne $prop.Data -and "$($prop.Data)" -match '^\d+$') {
         $items += [pscustomobject]@{

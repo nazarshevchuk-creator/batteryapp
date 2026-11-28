@@ -69,7 +69,8 @@ def main(argv: list[str] | None = None) -> int:
         time.sleep(1)
         _out(collect(monitor))
         monitor.stop()
-        notify_user()
+        if not args.no_notify:
+            notify_user()
         return 0
 
     if args.once:

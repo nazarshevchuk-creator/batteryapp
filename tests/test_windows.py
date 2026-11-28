@@ -138,6 +138,12 @@ class BluetoothSourceTests(unittest.TestCase):
                 "battery": 77,
             },
             {
+                "name": "MX Keys Mini",
+                "instance": "BTHLE\\DEV_9ABC",
+                "class": "Keyboard",
+                "battery": 82,
+            },
+            {
                 "name": "G435 Wireless Gaming Headset",
                 "instance": "BTHENUM\\DEV_5678",
                 "class": "AudioEndpoint",
@@ -148,10 +154,17 @@ class BluetoothSourceTests(unittest.TestCase):
         with mock.patch.object(windows.sys, "platform", "win32"), \
              mock.patch.object(windows.subprocess, "run", return_value=completed):
             states = windows.WindowsBluetoothSource().poll()
-        self.assertEqual(len(states), 1)
-        self.assertEqual(states[0]["kind"], "mouse")
-        self.assertEqual(states[0]["level"], 77)
-        self.assertEqual(states[0]["model"], "MX Master 3")
+        self.assertEqual({state["kind"] for state in states}, {"mouse", "keyboard"})
+        self.assertEqual(
+            {(state["kind"], state["level"]) for state in states},
+            {("mouse", 77), ("keyboard", 82)},
+        )
+        self.assertEqual(
+            {state["model"] for state in states}, {"MX Master 3", "MX Keys Mini"}
+        )
+
+    def test_pnp_query_includes_bluetooth_le(self):
+        self.assertIn("InstanceId -like 'BTH*'", windows.POWERSHELL_SCRIPT)
 
     def test_hid_source_is_noop_without_hidapi(self):
         source = windows.WindowsHidBatterySource()
