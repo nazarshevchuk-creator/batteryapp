@@ -35,7 +35,7 @@ try:
 except ImportError:  # Windows
     fcntl = None  # type: ignore[assignment]
 
-from . import paths, resources
+from . import notify_sound, paths, resources
 from .sources import (
     BluezSource,
     SysfsSource,
@@ -865,15 +865,26 @@ class Notifier:
     THRESHOLD = 15
     REARM = 20
 
-    def __init__(self, path: str | None = None, threshold: int | None = None):
+    def __init__(
+        self,
+        path: str | None = None,
+        threshold: int | None = None,
+        sender=None,
+    ):
         self.path = path or str(paths.NOTIFIER_PATH)
         self._lock = threading.Lock()
         self._state = self._load()
         self._last_saved: dict = {}
+        # Windows: показываем тост через иконку в трее (надёжнее winotify).
+        self._sender = sender
         saved = get_notify_threshold() if threshold is None else max(5, min(80, int(threshold)))
         self.threshold = saved
         Notifier.THRESHOLD = saved
         Notifier.REARM = min(100, saved + 5)
+
+    def set_sender(self, sender) -> None:
+        """Задаёт UI-канал уведомлений (например, тост через трей)."""
+        self._sender = sender
 
     def set_threshold(self, threshold: int) -> int:
         with self._lock:
@@ -909,6 +920,12 @@ class Notifier:
     def _send(self, title: str, body: str) -> None:
         icon = resources.icon_path()
         if sys.platform == "win32":
+            if self._sender is not None:
+                try:
+                    if self._sender(title, body):
+                        return
+                except Exception:  # noqa: BLE001 — падение трея не должно ломать монитор
+                    pass
             try:
                 from winotify import Notification
 
@@ -941,6 +958,15 @@ class Notifier:
             )
         except OSError:
             pass
+        # На Linux у notify-send нет звука — добавляем свой мягкий сигнал.
+        notify_sound.play()
+
+    def send_test(self) -> None:
+        """Показывает тестовое уведомление тем же путём, что и предупреждения."""
+        self._send(
+            "Volt: проверка уведомлений",
+            "Всё работает — сюда будут приходить предупреждения о низком заряде.",
+        )
 
     def check(self, state: dict) -> None:
         key = state.get("key")

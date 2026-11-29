@@ -269,6 +269,9 @@ class NotifierTests(unittest.TestCase):
         platform_patcher = mock.patch.object(core.sys, "platform", "linux")
         platform_patcher.start()
         self.addCleanup(platform_patcher.stop)
+        sound_patcher = mock.patch.object(core.notify_sound, "play")
+        self.sound = sound_patcher.start()
+        self.addCleanup(sound_patcher.stop)
         settings_patcher = mock.patch.object(
             core, "SETTINGS_PATH", os.path.join(self.tmp.name, "settings.json")
         )
@@ -315,6 +318,47 @@ class NotifierTests(unittest.TestCase):
         self.assertIn("Volt", args)
         self.assertTrue(any(str(a).endswith("assets/icon.png") for a in args))
         self.assertIn("осталось 7%", " ".join(args))
+        self.sound.assert_called_once_with()
+
+    def test_linux_sound_can_be_disabled_by_env(self):
+        with mock.patch.dict(os.environ, {"VOLT_NOTIFY_SOUND": "off"}):
+            self.assertFalse(core.notify_sound.enabled())
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("VOLT_NOTIFY_SOUND", None)
+            self.assertTrue(core.notify_sound.enabled())
+
+    def test_windows_tray_sender_takes_priority(self):
+        toast = mock.Mock()
+        winotify = mock.Mock()
+        winotify.Notification.return_value = toast
+        sender = mock.Mock(return_value=True)
+
+        with (
+            mock.patch.object(core.sys, "platform", "win32"),
+            mock.patch.dict("sys.modules", {"winotify": winotify}),
+        ):
+            self.notifier.set_sender(sender)
+            self.check(15)
+
+        sender.assert_called_once()
+        self.assertIn("осталось 15%", sender.call_args.args[0])
+        winotify.Notification.assert_not_called()
+
+    def test_windows_falls_back_to_winotify_when_tray_fails(self):
+        toast = mock.Mock()
+        winotify = mock.Mock()
+        winotify.Notification.return_value = toast
+        sender = mock.Mock(return_value=False)
+
+        with (
+            mock.patch.object(core.sys, "platform", "win32"),
+            mock.patch.dict("sys.modules", {"winotify": winotify}),
+        ):
+            self.notifier.set_sender(sender)
+            self.check(15)
+
+        winotify.Notification.assert_called_once()
+        toast.show.assert_called_once_with()
 
     def test_windows_notification_triggers_at_fifteen_percent(self):
         toast = mock.Mock()

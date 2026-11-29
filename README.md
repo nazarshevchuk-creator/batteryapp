@@ -19,7 +19,7 @@ Volt показывает заряд беспроводной мыши и кла
 **Linux.** Три варианта:
 
 - `Volt-linux-x86_64` — готовый бинарник в один файл (`chmod +x Volt-linux-x86_64 && ./Volt-linux-x86_64`);
-- `volt_0.5.1_amd64.deb` — `sudo apt install ./volt_0.5.1_amd64.deb`;
+- `volt_0.5.2_amd64.deb` — `sudo apt install ./volt_0.5.2_amd64.deb`;
 - `Volt-linux-x86_64.tar.gz` — распаковать и запустить `./Volt`.
 
 В tar.gz-сборке udev-правило нужно поставить отдельно, иначе мышь Attack Shark,
@@ -44,6 +44,11 @@ sudo udevadm trigger --subsystem-match=hidraw
 Уведомление приходит один раз на цикл разряда. После зарядки или когда уровень
 снова поднимается выше 15%, оно взводится заново. Пока устройство не в сети,
 уведомлений по нему нет.
+
+На Linux к уведомлению добавляется короткий мягкий звук (его можно отключить
+переменной окружения `VOLT_NOTIFY_SOUND=0`). На Windows показывается обычный
+тост справа снизу со стандартным системным звуком. Проверить канал и звук можно
+в меню трея: «Проверить уведомление».
 
 Окно можно закрыть: приложение останется в трее и продолжит работать.
 Повторный запуск снова покажет окно. Автозапуск включается в меню
@@ -152,7 +157,7 @@ python -m pip install PySide6 hidapi pyinstaller
 pyinstaller --noconfirm --clean packaging/volt.spec
 ```
 
-На Linux получится `dist/Volt`, потом `sh packaging/build_linux.sh 0.5.1 amd64`
+На Linux получится `dist/Volt`, потом `sh packaging/build_linux.sh 0.5.2 amd64`
 соберёт `.deb` и `.tar.gz`. На Windows получится `dist/Volt.exe`.
 
 GitHub Actions запускает тесты, собирает Linux и Windows, а по тегу `v*`

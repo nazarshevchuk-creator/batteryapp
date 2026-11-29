@@ -576,6 +576,21 @@ class MainWindow(QMainWindow):
         if not self.anim_timer.isActive():
             self.anim_timer.start(ANIM_INTERVAL_MS)
 
+    def test_notification(self) -> None:
+        """Показывает тестовое уведомление, чтобы проверить звук и тост."""
+        notifier = getattr(self.monitor, "notifier", None)
+        if notifier is not None:
+            notifier.send_test()
+            return
+        tray = getattr(self, "tray", None)
+        if tray is not None:
+            tray.showMessage(
+                APP_NAME,
+                "Всё работает — сюда будут приходить предупреждения о низком заряде.",
+                QSystemTrayIcon.Information,
+                7000,
+            )
+
     def closeEvent(self, event) -> None:  # noqa: N802
         if self._quitting:
             event.accept()
@@ -820,6 +835,7 @@ def run(notify: bool = True, debug: bool = False, startup_hidden: bool = False) 
         tray_menu = QMenu()
         tray_menu.addAction("Открыть", window.show_window)
         tray_menu.addAction("Обновить", window.refresh_now)
+        tray_menu.addAction("Проверить уведомление", window.test_notification)
         tray_menu.addSeparator()
         tray_menu.addAction("Выход", window.quit_app)
         tray.setContextMenu(tray_menu)
@@ -832,6 +848,16 @@ def run(notify: bool = True, debug: bool = False, startup_hidden: bool = False) 
         window.tray = tray
     else:
         window.tray = None
+
+    if monitor.notifier is not None:
+        def _tray_notify(title: str, body: str) -> bool:
+            tray = getattr(window, "tray", None)
+            if tray is None or not tray.isVisible():
+                return False
+            tray.showMessage(title, body, QSystemTrayIcon.Information, 7000)
+            return True
+
+        monitor.notifier.set_sender(_tray_notify)
 
     app.aboutToQuit.connect(monitor.stop)
 
