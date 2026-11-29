@@ -305,6 +305,16 @@ class SharedReceiverParserTests(unittest.TestCase):
         self.assertIsNone(reading.level)
         self.assertFalse(reading.online)
 
+    def test_receiver33_charging_while_radio_unlinked_stays_online(self):
+        frame = bytearray(_xctech_frame(75, charging=True))
+        frame[15] = 0
+        _xctech_checksum(frame, report_id=True)
+        reading = vendor_hid.parse_xctech_battery(bytes(frame))
+        self.assertIsNotNone(reading)
+        self.assertTrue(reading.online)
+        self.assertTrue(reading.charging)
+        self.assertEqual(reading.level, 75)
+
     def test_receiver33_marks_mouse_away_offline(self):
         frame = bytearray(32)
         frame[:2] = b"\x10\x02"

@@ -201,6 +201,25 @@ class KeyboardDecisionTests(unittest.TestCase):
         self.assertEqual(decision.level, 85)
         self.assertEqual(decision.status, "клавиатура не найдена")
 
+    def test_rising_battery_trend_marks_royuan_keyboard_charging(self):
+        with (
+            mock.patch.object(core, "load_last_known", return_value={"keyboard": 14}),
+            mock.patch.object(core, "HISTORY_PATH", "/nonexistent/history.json"),
+        ):
+            reader = core.KeyboardReader()
+        d1 = core.decide_keyboard_state([self.reading(14)], wired=False, last_level=14)
+        self.assertFalse(reader._update_charging_trend(d1).charging)
+        d2 = core.decide_keyboard_state([self.reading(32)], wired=False, last_level=14)
+        res = reader._update_charging_trend(d2)
+        self.assertTrue(res.charging)
+        self.assertEqual(res.status, "заряжается")
+        # Остаётся на зарядке пока процент держится на 32%
+        d3 = core.decide_keyboard_state([self.reading(32)], wired=False, last_level=32)
+        self.assertTrue(reader._update_charging_trend(d3).charging)
+        # Снимается с зарядки когда процент пошёл вниз
+        d4 = core.decide_keyboard_state([self.reading(31)], wired=False, last_level=32)
+        self.assertFalse(reader._update_charging_trend(d4).charging)
+
 
 class HistoryStoreTests(unittest.TestCase):
     def test_records_changes_and_heartbeat(self):
@@ -250,6 +269,13 @@ class NotifierTests(unittest.TestCase):
         platform_patcher = mock.patch.object(core.sys, "platform", "linux")
         platform_patcher.start()
         self.addCleanup(platform_patcher.stop)
+        settings_patcher = mock.patch.object(
+            core, "SETTINGS_PATH", os.path.join(self.tmp.name, "settings.json")
+        )
+        settings_patcher.start()
+        self.addCleanup(settings_patcher.stop)
+        core.Notifier.THRESHOLD = 15
+        core.Notifier.REARM = 20
         self.notifier = core.Notifier(path=os.path.join(self.tmp.name, "state.json"))
 
     def check(self, level, **kw):

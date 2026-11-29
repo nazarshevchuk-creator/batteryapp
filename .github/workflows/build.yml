@@ -53,10 +53,13 @@ jobs:
         run: |
           VERSION=$(python -c "import batteryapp; print(batteryapp.__version__)")
           sh packaging/build_linux.sh "$VERSION" amd64
+          cp -f dist/Volt dist/Volt-linux-x86_64
+          chmod +x dist/Volt-linux-x86_64
       - uses: actions/upload-artifact@v4
         with:
           name: linux
           path: |
+            dist/Volt-linux-x86_64
             dist/*.deb
             dist/*.tar.gz
           if-no-files-found: error
@@ -122,6 +125,7 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           files: |
+            artifacts/Volt-linux-x86_64
             artifacts/*.deb
             artifacts/*.tar.gz
             artifacts/*.exe

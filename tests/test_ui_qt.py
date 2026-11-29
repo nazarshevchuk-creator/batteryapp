@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import time
 import unittest
+from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.pop("QT_STYLE_OVERRIDE", None)
@@ -167,19 +168,170 @@ class UiLogicTests(unittest.TestCase):
             def stop(self):
                 pass
 
-        window = ui_qt.MainWindow(FakeMonitor())
-        window.show()
-        self.app.processEvents()
-        self.assertEqual(set(window.cards), {"mouse", "keyboard"})
-        self.assertEqual(window.cards["mouse"].chip.text(), "●  в сети")
-        self.assertEqual(window.cards["keyboard"].chip.text(), "⚡  На зарядке")
-        window.threshold_spin.setValue(25)
-        self.assertEqual(window.threshold_slider.value(), 25)
-        self.assertIn("25%", window.threshold_chip.text())
-        window.threshold_spin.setValue(15)
-        window.grab()
-        window.hide()
-        window.deleteLater()
+        with (
+            mock.patch.object(ui_qt, "get_notify_threshold", return_value=15),
+            mock.patch.object(ui_qt, "set_notify_threshold", side_effect=lambda v: v),
+        ):
+            window = ui_qt.MainWindow(FakeMonitor())
+            window.show()
+            self.app.processEvents()
+            self.assertEqual(set(window.cards), {"mouse", "keyboard"})
+            self.assertEqual(window.cards["mouse"].chip.text(), "●  в сети")
+            self.assertEqual(window.cards["keyboard"].chip.text(), "⚡  На зарядке")
+            window.threshold_spin.setValue(25)
+            self.assertEqual(window.threshold_slider.value(), 25)
+            self.assertIn("25%", window.threshold_chip.text())
+            window.threshold_spin.setValue(15)
+
+            # Клик по карточке открывает встроенную панель истории с анимацией
+            window._open_detail("keyboard")
+            self.assertEqual(window.stack.currentIndex(), 1)
+            self.assertEqual(window.detail_panel.key, "keyboard")
+            window._on_anim_frame()
+            window._close_detail_panel()
+            self.assertEqual(window.stack.currentIndex(), 0)
+
+            window.grab()
+            window.hide()
+            self.assertFalse(window.anim_timer.isActive())
+            window.deleteLater()
+
+    def test_animations_particles_hover_and_gradient_rules(self):
+        # Градиент дуги по уровню: >50% зелёный->бирюзовый, 20-50% жёлтый, <20% красный
+        c_high_s, c_high_e = ui_qt.gauge_gradient_colors(78, False, True)
+        self.assertEqual((c_high_s.name(), c_high_e.name()), ("#2fc27d", "#00e5ff"))
+
+        c_mid_s, c_mid_e = ui_qt.gauge_gradient_colors(35, False, True)
+        self.assertEqual((c_mid_s.name(), c_mid_e.name()), ("#f5a623", "#ffd54f"))
+
+        c_low_s, c_low_e = ui_qt.gauge_gradient_colors(14, False, True)
+        self.assertEqual((c_low_s.name(), c_low_e.name()), ("#e01c24", "#ff5252"))
+
+        # Count-up анимация и вспышка при 100% на кольце
+        gauge = ui_qt.RingGauge(122)
+        gauge.set_value(80, charging=True, online=True)
+        self.assertLess(gauge._display_level, 80.0)
+        for _ in range(30):
+            gauge.step_animation(0.05)
+        self.assertAlmostEqual(gauge._display_level, 80.0, places=0)
+
+        gauge.set_value(100, charging=True, online=True)
+        self.assertGreater(gauge._full_flash, 0.5)
+        gauge.grab()
+
+        # Карточка: частицы при зарядке, hover-подъём и низкий заряд
+        card = ui_qt.DeviceCard("keyboard")
+        card.update_state(
+            {
+                "key": "keyboard",
+                "name": "Клавиатура",
+                "kind": "keyboard",
+                "model": "ROYUAN 2.4G Wireless Keyboard",
+                "level": 32,
+                "charging": True,
+                "online": True,
+                "status": "заряжается",
+            }
+        )
+        card._hovered = True
+        for _ in range(10):
+            card.step_animation(0.03)
+        self.assertGreater(card._hover_progress, 0.5)
+        card.grab()
+
+        card.update_state(
+            {
+                "key": "keyboard",
+                "name": "Клавиатура",
+                "kind": "keyboard",
+                "model": "ROYUAN 2.4G Wireless Keyboard",
+                "level": 12,
+                "charging": False,
+                "online": True,
+                "status": "",
+            }
+        )
+        self.assertTrue(card._low)
+        card.step_animation(0.03)
+        card.grab()
+        card.deleteLater()
+        gauge.deleteLater()
+
+    def test_next_level_wow_effects(self):
+        from PySide6.QtCore import QPointF
+
+        # 1. Крупные карточки и большое кольцо
+        card = ui_qt.DeviceCard("keyboard", stagger_index=1)
+        self.assertGreaterEqual(card.minimumWidth(), 520)
+        self.assertGreaterEqual(card.height(), 270)
+        self.assertGreaterEqual(card.gauge.width(), 170)
+
+        # 2. Волна жидкости внутри кольца (две волны с разной фазой + ускорение при зарядке)
+        p1_before, p2_before = card.gauge.liquid.phase1, card.gauge.liquid.phase2
+        card.gauge.liquid.step(0.05, charging=True)
+        self.assertNotEqual(card.gauge.liquid.phase1, p1_before)
+        self.assertNotEqual(card.gauge.liquid.phase2, p2_before)
+
+        # 3. Искры по дуге и круговые волны от карточки при зарядке
+        card.gauge.sparks.step(0.05, 180.0)
+        card.ripples.step(0.1)
+        self.assertGreater(card.ripples.time_acc, 0.0)
+
+        # 4. Вспышка и волна света по окну в момент подключения зарядки
+        shock = ui_qt.ChargingShockwaveEffect()
+        shock.trigger(QPointF(300.0, 200.0))
+        self.assertTrue(shock.active)
+        shock.step(0.2)
+        self.assertTrue(shock.active)
+
+        # 5. 3D-наклон карточки за курсором (tilt) и блик за мышью
+        card.tilt.set_cursor(QPointF(480.0, 40.0), card.width(), card.height())
+        card.tilt.step(0.1)
+        self.assertGreater(card.tilt.norm_x, 0.1)
+        self.assertLess(card.tilt.norm_y, -0.1)
+
+        # 6. Фон: зарядка = голубой, норма = фиолетовый, ниже порога = красный
+        bg = ui_qt.AmbientBackground()
+        bg.set_state_targets(any_charging=True, any_low=False)
+        for _ in range(5):
+            bg.step(0.08)
+        self.assertGreater(bg.charging_mix, 0.5)
+
+        # 7. Мини-график на карточке и оценка времени до полной зарядки (ETA)
+        now = time.time()
+        samples = [
+            {"t": now - 600, "l": 30, "o": 1, "c": 1},
+            {"t": now - 300, "l": 35, "o": 1, "c": 1},
+            {"t": now, "l": 40, "o": 1, "c": 1},
+        ]
+        eta_mins = ui_qt.estimate_full_charge_minutes(40, True, samples)
+        self.assertIsNotNone(eta_mins)
+        self.assertGreater(eta_mins, 0)
+        eta_str = ui_qt.format_charge_eta(40, True, samples)
+        self.assertIn("До 100%", eta_str)
+
+        # Сигнал подключения зарядки при переходе False -> True
+        triggered = []
+        card.chargingStarted.connect(triggered.append)
+        card.update_state(
+            {"key": "keyboard", "name": "Клавиатура", "level": 40, "charging": False, "online": True},
+            samples=samples,
+        )
+        card.update_state(
+            {"key": "keyboard", "name": "Клавиатура", "level": 41, "charging": True, "online": True},
+            samples=samples,
+        )
+        self.assertEqual(triggered, ["keyboard"])
+        self.assertFalse(card.eta_label.isHidden())
+        self.assertIn("До 100%", card.eta_label.text())
+
+        # 8. Плавное появление карточек при запуске (stagger)
+        self.assertFalse(card.stagger.finished)
+        for _ in range(20):
+            card.step_animation(0.05)
+        self.assertTrue(card.stagger.finished)
+        card.grab()
+        card.deleteLater()
 
 
 if __name__ == "__main__":

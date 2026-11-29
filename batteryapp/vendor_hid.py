@@ -396,7 +396,17 @@ def parse_ajazz_event(frame: bytes) -> Reading | None:
         body = frame
     else:
         return None
+    level = body[2]
+    charge = body[3]
     if body[1] == 0x00:
+        if charge == 0x01:
+            return Reading(
+                level=level if _plausible(level) else None,
+                charging=True,
+                online=True,
+                status="заряжается",
+                protocol="ajazz-0xc0",
+            )
         return Reading(
             level=None,
             online=False,
@@ -405,8 +415,6 @@ def parse_ajazz_event(frame: bytes) -> Reading | None:
         )
     if body[1] != 0x01:
         return None
-    level = body[2]
-    charge = body[3]
     if level == 0xFF:
         if charge != 0:
             return Reading(
@@ -505,6 +513,21 @@ def parse_xctech_battery(frame: bytes) -> Reading | None:
         model = None
 
     if frame[1] == 2:
+        if (
+            frame[2:4] == b"\x01\x0b"
+            and frame[12] in (1, 2)
+            and (sum(frame[4:31]) & 0xFF) == frame[31]
+        ):
+            charging = frame[12] == 1
+            level = frame[13]
+            return Reading(
+                level=level if 0 <= level <= 100 else None,
+                charging=charging,
+                status="заряжается" if charging else "заряжена",
+                protocol="xctech-0x10",
+                model=model or "2.4G mouse",
+                online=True,
+            )
         return Reading(
             level=None,
             status="мышь отключена",
@@ -519,7 +542,18 @@ def parse_xctech_battery(frame: bytes) -> Reading | None:
     ):
         return None
 
+    level = frame[13]
+    charging = frame[12] == 1
     if frame[14] == 0:
+        if frame[12] in (1, 2):
+            return Reading(
+                level=level if 0 <= level <= 100 else None,
+                charging=charging,
+                status="заряжается" if charging else "заряжена",
+                protocol="xctech-0x10",
+                model=model or "2.4G mouse",
+                online=True,
+            )
         return Reading(
             level=None,
             status="мышь отключена",
@@ -532,8 +566,6 @@ def parse_xctech_battery(frame: bytes) -> Reading | None:
     if model is None:
         return None
 
-    level = frame[13]
-    charging = frame[12] == 1
     if level == 0xFF and charging:
         return Reading(
             level=None,
@@ -1184,7 +1216,11 @@ def _protocols_for(
         return []
 
     if brand == "ajazz":
-        return [("ajazz-0x05", read_ajazz), ("ajazz-0x10", read_ajazz_modern)]
+        return [
+            ("ajazz-0x05", read_ajazz),
+            ("ajazz-0x10", read_ajazz_modern),
+            ("xctech-0x10", read_xctech_battery),
+        ]
 
     protocols: list[tuple[str, object]] = []
     if brand == "mchose":
@@ -1308,9 +1344,41 @@ class VendorHidSource:
                         continue
                     state = self._make_state(key, group, reading)
                     found[state["key"]] = state
+        self._promote_wired_charging(found, groups)
         self._confirm_offline(found, now)
         self._cache = found
         return [dict(state) for state in found.values()]
+
+    def _promote_wired_charging(
+        self,
+        found: dict[str, dict],
+        groups: dict[tuple[int, int, str], list[dict]],
+    ) -> None:
+        """Если 2.4G-ресивер мыши пишет «не в сети», но та же мышь подключена по кабелю к ПК."""
+        offline_mice = [
+            state
+            for state in found.values()
+            if state.get("kind") == "mouse" and not state.get("online", True)
+        ]
+        if not offline_mice:
+            return
+        wired_mouse_present = False
+        for key, group in groups.items():
+            if _kind_hint(group) != "mouse":
+                continue
+            state_key = _device_key(group[0])
+            if state_key in found:
+                continue
+            text = " ".join(_text(info) for info in group).lower()
+            if not any(word in text for word in WIRELESS_WORDS):
+                wired_mouse_present = True
+                break
+        if not wired_mouse_present:
+            return
+        for state in offline_mice:
+            state["online"] = True
+            state["charging"] = True
+            state["status"] = "по кабелю"
 
     def _confirm_offline(self, found: dict[str, dict], now: float) -> None:
         observed = set(found)

@@ -25,10 +25,12 @@ except ImportError:  # на Linux модуль нужен только для т
     hid = None  # type: ignore[assignment]
 
 from .core import (
+    HISTORY_PATH,
     MOUSE_MODELS,
     DeviceState,
     HistoryStore,
     HidrawInfo,
+    KbDecision,
     KbReading,
     Notifier,
     decide_keyboard_state,
@@ -283,6 +285,70 @@ class WindowsKeyboardReader:
         self._thread: threading.Thread | None = None
         last = load_last_known().get("keyboard")
         self._last_level = last if isinstance(last, int) and 1 <= last <= 100 else None
+        self._prev_online_level: int | None = self._last_level
+        self._trend_charging: bool = self._load_recent_trend_charging()
+        self._last_rise_ts: float = time.monotonic() if self._trend_charging else 0.0
+
+    def _load_recent_trend_charging(self) -> bool:
+        try:
+            with open(HISTORY_PATH, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return False
+        if not isinstance(data, dict):
+            return False
+        samples = data.get("keyboard")
+        if not isinstance(samples, list) or len(samples) < 2:
+            return False
+        now = time.time()
+        recent = [
+            s
+            for s in samples[-60:]
+            if isinstance(s, dict)
+            and isinstance(s.get("l"), int)
+            and 1 <= s["l"] <= 100
+            and isinstance(s.get("t"), (int, float))
+            and now - s["t"] <= 3600
+        ]
+        if len(recent) < 2:
+            return False
+        prev_level = recent[0]["l"]
+        rising = False
+        for s in recent[1:]:
+            lvl = s["l"]
+            if lvl > prev_level:
+                rising = True
+            elif lvl < prev_level:
+                rising = False
+            prev_level = lvl
+        return rising
+
+    def _update_charging_trend(self, decision: KbDecision) -> KbDecision:
+        now = time.monotonic()
+        level = decision.level
+        if not decision.online:
+            self._trend_charging = False
+            return decision
+        if isinstance(level, int) and 1 <= level <= 100:
+            if self._prev_online_level is not None:
+                if level > self._prev_online_level:
+                    self._trend_charging = True
+                    self._last_rise_ts = now
+                elif level < self._prev_online_level:
+                    self._trend_charging = False
+            self._prev_online_level = level
+        if self._trend_charging and self._last_rise_ts and now - self._last_rise_ts > 2700:
+            self._trend_charging = False
+        if self._trend_charging and not decision.charging:
+            return KbDecision(
+                online=True,
+                level=decision.level,
+                charging=True,
+                status="заряжается",
+                model=decision.model,
+                wait=decision.wait,
+            )
+        return decision
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -344,8 +410,21 @@ class WindowsKeyboardReader:
     def _run(self) -> None:
         while not self._stop.is_set():
             devices = self._devices()
+            receiver_pids = {
+                int(d.get("product_id") or 0)
+                for d in devices
+                if any(
+                    w in str(d.get("product_string") or "").lower()
+                    for w in ("2.4g", "wireless", "receiver", "dongle")
+                )
+            }
             wired = any(
-                d.get("product_id") in WIRED_KEYBOARD_PIDS for d in devices
+                d.get("product_id") in WIRED_KEYBOARD_PIDS
+                or (
+                    bool(receiver_pids)
+                    and int(d.get("product_id") or 0) not in receiver_pids
+                )
+                for d in devices
             )
             if not devices:
                 self._set(
@@ -365,8 +444,8 @@ class WindowsKeyboardReader:
                 except Exception as exc:  # noqa: BLE001
                     error = f"ошибка чтения: {exc}"
 
-            decision = decide_keyboard_state(
-                readings, wired, self._last_level, error
+            decision = self._update_charging_trend(
+                decide_keyboard_state(readings, wired, self._last_level, error)
             )
             if decision.level is not None and decision.level != self._last_level:
                 self._last_level = decision.level
