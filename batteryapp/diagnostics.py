@@ -43,17 +43,27 @@ def _decode(value) -> str:
 
 def _hid_lines() -> list[str]:
     lines: list[str] = []
-    try:
-        import hid  # type: ignore[import-not-found]
-    except Exception as exc:  # noqa: BLE001
-        lines.append(f"hid: НЕ ИМПОРТИРУЕТСЯ ({exc})")
-        return lines
-    lines.append(f"hid: {getattr(hid, '__file__', '?')}")
-    try:
-        devices = hid.enumerate()
-    except Exception as exc:  # noqa: BLE001
-        lines.append(f"hid.enumerate(): ОШИБКА ({exc})")
-        return lines
+    devices: list[dict] = []
+    if sys.platform.startswith("linux"):
+        try:
+            from .vendor_hid import _enumerate_linux_hidraw
+
+            devices = _enumerate_linux_hidraw()
+            lines.append("hid: linux /dev/hidraw + sysfs")
+        except Exception as exc:  # noqa: BLE001
+            lines.append(f"hidraw: ОШИБКА ({exc})")
+    if not devices:
+        try:
+            import hid  # type: ignore[import-not-found]
+        except Exception as exc:  # noqa: BLE001
+            lines.append(f"hid: НЕ ИМПОРТИРУЕТСЯ ({exc})")
+            return lines
+        lines.append(f"hid: {getattr(hid, '__file__', '?')}")
+        try:
+            devices = hid.enumerate()
+        except Exception as exc:  # noqa: BLE001
+            lines.append(f"hid.enumerate(): ОШИБКА ({exc})")
+            return lines
     lines.append(f"hid.enumerate(): {len(devices)} устройств")
     for info in devices:
         lines.append(

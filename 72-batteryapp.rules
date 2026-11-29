@@ -1,17 +1,19 @@
 # Мышь Xenta / Attack Shark 2.4G (1d57:fa60): доступ к status-коллекции.
-SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1d57", ATTRS{idProduct}=="fa60", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1d57", ATTRS{idProduct}=="fa60", TAG+="uaccess", MODE="0666"
 
 # Клавиатуры и 2.4G-ресиверы Rongyuan / AJAZZ на SONiX VID (3151:*).
-SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3151", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3151", TAG+="uaccess", MODE="0666"
 
 # MCHOSE: мыши и клавиатуры на 2.4G-донглах.
-SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3837", TAG+="uaccess"
-SUBSYSTEM=="hidraw", ATTRS{idVendor}=="5253", TAG+="uaccess"
-SUBSYSTEM=="hidraw", ATTRS{idVendor}=="2023", TAG+="uaccess"
-SUBSYSTEM=="hidraw", ATTRS{idVendor}=="41e4", TAG+="uaccess"
-SUBSYSTEM=="hidraw", ATTRS{idVendor}=="a8a5", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3837", TAG+="uaccess", MODE="0666"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="5253", TAG+="uaccess", MODE="0666"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="2023", TAG+="uaccess", MODE="0666"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="41e4", TAG+="uaccess", MODE="0666"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="a8a4", TAG+="uaccess", MODE="0666"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="a8a5", TAG+="uaccess", MODE="0666"
 
-# AJAZZ: старые 2.4G-донглы (AJ139/AJ179/AJ199).
-SUBSYSTEM=="hidraw", ATTRS{idVendor}=="248a", TAG+="uaccess"
-SUBSYSTEM=="hidraw", ATTRS{idVendor}=="249a", TAG+="uaccess"
-SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3554", TAG+="uaccess"
+# AJAZZ / CompX / XCTECH: 2.4G-донглы мышей и клавиатур.
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="248a", TAG+="uaccess", MODE="0666"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="249a", TAG+="uaccess", MODE="0666"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3554", TAG+="uaccess", MODE="0666"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="25a7", TAG+="uaccess", MODE="0666"

@@ -99,6 +99,35 @@ class UiLogicTests(unittest.TestCase):
             {"vendor:mouse", "vendor:keyboard"},
         )
 
+        # Generic sysfs/UPower HID battery (kind='device') also hides empty placeholders.
+        generic_snapshot = {
+            "mouse": {
+                "key": "mouse",
+                "kind": "mouse",
+                "online": False,
+                "model": None,
+                "status": "донгл мыши не найден",
+            },
+            "keyboard": {
+                "key": "keyboard",
+                "kind": "keyboard",
+                "online": False,
+                "model": None,
+                "status": "клавиатура не найдена",
+            },
+            "power:hidpp_battery_0": {
+                "key": "power:hidpp_battery_0",
+                "kind": "device",
+                "online": True,
+                "model": "MX Master 3",
+                "status": "",
+            },
+        }
+        self.assertEqual(
+            {state["key"] for state in ui_qt._visible_states(generic_snapshot)},
+            {"power:hidpp_battery_0"},
+        )
+
     def test_window_builds_cards(self):
         class FakeMonitor:
             history = None

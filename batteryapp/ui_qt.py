@@ -294,12 +294,25 @@ def chip_state(state: dict) -> tuple[str, str]:
 
 
 def _visible_states(snapshot: dict) -> list[dict]:
-    represented_kinds = {
-        state.get("kind")
+    non_placeholders = [
+        state
         for key, state in snapshot.items()
         if key not in PLACEHOLDER_STATUSES
-        and state.get("kind") in PLACEHOLDER_STATUSES
+    ]
+    represented_kinds = {
+        state.get("kind")
+        for state in non_placeholders
+        if state.get("kind") in PLACEHOLDER_STATUSES
     }
+    if any(state.get("kind") == "device" for state in non_placeholders):
+        for kind in PLACEHOLDER_STATUSES:
+            placeholder = snapshot.get(kind)
+            if (
+                placeholder
+                and not placeholder.get("online")
+                and placeholder.get("model") is None
+            ):
+                represented_kinds.add(kind)
     return [
         state
         for key, state in snapshot.items()

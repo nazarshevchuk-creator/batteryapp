@@ -833,7 +833,10 @@ EXTERNAL_OFFLINE_GRACE = 90.0
 class Monitor:
     """Собирает состояния: vendor-драйверы + стандартные источники Linux."""
 
-    EXTERNAL_SCAN_INTERVAL = 10.0
+    EXTERNAL_SCAN_INTERVAL = 2.0
+    EXTERNAL_OFFLINE_GRACE = EXTERNAL_OFFLINE_GRACE
+    MOUSE_OFFLINE_GRACE = 4.0
+    KEYBOARD_OFFLINE_GRACE = 30.0
     EXTERNAL_KEEP = 3600.0  # час показываем устройство, которое пропало
 
     def __init__(self, debug: bool = False, notify: bool = True, history: bool = True):
@@ -918,9 +921,21 @@ class Monitor:
                     del self._external[key]
                     self._external_seen.pop(key, None)
                     continue
-                if age < EXTERNAL_OFFLINE_GRACE:
+                state = self._external[key]
+                kind = state.get("kind")
+                if state.get("source") == VendorHidSource.name:
+                    grace = (
+                        self.MOUSE_OFFLINE_GRACE
+                        if kind == "mouse"
+                        else self.KEYBOARD_OFFLINE_GRACE
+                        if kind == "keyboard"
+                        else EXTERNAL_OFFLINE_GRACE
+                    )
+                else:
+                    grace = EXTERNAL_OFFLINE_GRACE
+                if age < grace:
                     continue
-                stale = dict(self._external[key])
+                stale = dict(state)
                 stale["online"] = False
                 stale["charging"] = False
                 stale["status"] = "не найдено"

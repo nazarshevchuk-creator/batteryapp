@@ -866,6 +866,92 @@ class VendorSourceTests(unittest.TestCase):
         self.assertEqual(reading.level, 86)
         self.assertEqual(dev.request_count, 2)
 
+    def test_receiver33_retries_after_stale_offline_reply(self):
+        class ReconnectingDevice(_FakeDevice):
+            def __init__(self):
+                super().__init__(b"", [], "", INPHIC_CAPTURED_REPLY)
+                self.request_count = 0
+
+            def write(self, data) -> int:
+                self.request_count += 1
+                return super().write(data)
+
+            def read(self, _size, _timeout):
+                if self.request_count == 1:
+                    return b"\x10\x02" + bytes(30)
+                return self.read_frame
+
+        dev = ReconnectingDevice()
+        with mock.patch.object(vendor_hid.time, "sleep"):
+            reading = vendor_hid.read_xctech_battery(dev)
+
+        self.assertIsNotNone(reading)
+        self.assertTrue(reading.online)
+        self.assertEqual(reading.level, 86)
+        self.assertEqual(dev.request_count, 2)
+
+    def test_offline_cached_reading_does_not_lock_protocol_cache(self):
+        opened: list[str] = []
+        group = [
+            {
+                "vendor_id": 0x249A,
+                "product_id": 0x5C2F,
+                "product_string": "Wireless-Receiver",
+                "path": b"stale-interface",
+                "usage_page": 0x0001,
+                "usage": 0x0000,
+                "interface_number": 2,
+            },
+            {
+                "vendor_id": 0x249A,
+                "product_id": 0x5C2F,
+                "product_string": "Wireless-Receiver",
+                "path": b"active-interface",
+                "usage_page": 0xFF01,
+                "usage": 0x0010,
+                "interface_number": 2,
+            },
+        ]
+        fake = _FakeHid([], b"", opened)
+        source = vendor_hid.VendorHidSource()
+        key = vendor_hid._group_key(group[0])
+        source._protocol_cache[key] = (b"stale-interface", "xctech-0x10")
+
+        def protocols_for(info, _kind, _brand):
+            if info["path"] == b"stale-interface":
+                return [
+                    (
+                        "xctech-0x10",
+                        lambda _dev: vendor_hid.Reading(
+                            level=None, online=False, status="мышь отключена"
+                        ),
+                    )
+                ]
+            return [("xctech-0x10", lambda _dev: vendor_hid.Reading(level=71, online=True))]
+
+        with (
+            mock.patch.object(vendor_hid, "hid", fake),
+            mock.patch.object(vendor_hid, "_protocols_for", side_effect=protocols_for),
+        ):
+            reading = source._read_group(key, group)
+
+        self.assertIsNotNone(reading)
+        self.assertTrue(reading.online)
+        self.assertEqual(reading.level, 71)
+        self.assertEqual(source._protocol_cache[key], (b"active-interface", "xctech-0x10"))
+
+    def test_parse_top_level_usage_extracts_vendor_and_standard_usages(self):
+        # 1 byte usage page 0x01, usage 0x02, collection 0x01
+        self.assertEqual(
+            vendor_hid._parse_top_level_usage(bytes.fromhex("05010902a101")),
+            (0x0001, 0x0002),
+        )
+        # 2 byte usage page 0xFF02, usage 0x02, collection 0x01
+        self.assertEqual(
+            vendor_hid._parse_top_level_usage(bytes.fromhex("0602ff0902a101")),
+            (0xFF02, 0x0002),
+        )
+
     def test_reads_mchose_and_skips_audio(self):
         opened: list[str] = []
         infos = [

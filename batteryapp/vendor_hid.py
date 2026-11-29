@@ -16,12 +16,22 @@ vendor-команды. Здесь собраны read-only запросы, сн�
 
 from __future__ import annotations
 
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None  # type: ignore[assignment]
+
+import glob
 import hashlib
+import os
+import re
+import select
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 
-try:  # hidapi: на Windows обязателен, на Linux ставится из requirements
+try:  # hidapi: на Windows обязателен, на Linux используем прямое чтение /dev/hidraw
     import hid  # type: ignore[import-not-found]
 except ImportError:  # pragma: no cover — зависит от окружения
     hid = None  # type: ignore[assignment]
@@ -472,6 +482,207 @@ def parse_xctech_battery(frame: bytes) -> Reading | None:
 
 
 # ---------------------------------------------------------------------------
+# Linux /dev/hidraw backend (не отвязывает драйвер ядра в отличие от libusb)
+# ---------------------------------------------------------------------------
+
+def _ioc(direction: int, type_: str, nr: int, size: int) -> int:
+    return (direction << 30) | (size << 16) | (ord(type_) << 8) | nr
+
+
+HIDIOCSFEATURE = lambda n: _ioc(3, "H", 0x06, n)  # noqa: E731
+HIDIOCGFEATURE = lambda n: _ioc(3, "H", 0x07, n)  # noqa: E731
+
+
+def _parse_top_level_usage(descriptor: bytes) -> tuple[int, int]:
+    """Извлекает (usage_page, usage) первой top-level коллекции из HID descriptor."""
+    usage_page = 0
+    usage = 0
+    i = 0
+    n = len(descriptor)
+    while i < n:
+        b = descriptor[i]
+        if b == 0xFE:  # long item
+            if i + 1 >= n:
+                break
+            size = descriptor[i + 1]
+            i += 3 + size
+            continue
+        size = b & 0x03
+        if size == 3:
+            size = 4
+        tag = b & 0xFC
+        val = int.from_bytes(descriptor[i + 1 : i + 1 + size], "little") if size else 0
+        if tag == 0x04:  # Usage Page (Global)
+            usage_page = val
+        elif tag == 0x08 and usage == 0:  # Usage (Local)
+            usage = val
+        elif tag == 0xA0:  # Collection (Main)
+            return usage_page, usage
+        i += 1 + size
+    return usage_page, usage
+
+
+def _read_sysfs_line(path: str) -> str:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def _enumerate_linux_hidraw() -> list[dict]:
+    """Перечисляет /dev/hidraw* с usage_page, usage и interface_number из sysfs."""
+    result: list[dict] = []
+    for syspath in sorted(glob.glob("/sys/class/hidraw/hidraw*")):
+        dev_dir = os.path.join(syspath, "device")
+        try:
+            with open(os.path.join(dev_dir, "uevent"), encoding="utf-8", errors="replace") as f:
+                uevent = f.read()
+            with open(os.path.join(dev_dir, "report_descriptor"), "rb") as f:
+                descriptor = f.read()
+        except OSError:
+            continue
+
+        m = re.search(r"HID_ID=[0-9A-Fa-f]{4}:([0-9A-Fa-f]{8}):([0-9A-Fa-f]{8})", uevent)
+        if not m:
+            continue
+        vid = int(m.group(1), 16)
+        pid = int(m.group(2), 16)
+        name_m = re.search(r"HID_NAME=(.*)", uevent)
+        uniq_m = re.search(r"HID_UNIQ=(.*)", uevent)
+        hid_name = name_m.group(1).strip() if name_m else ""
+        serial = uniq_m.group(1).strip() if uniq_m else ""
+
+        real_dev = os.path.realpath(dev_dir)
+        iface_dir = os.path.dirname(real_dev)
+        usb_dir = os.path.dirname(iface_dir)
+        iface_num = -1
+        iface_str = _read_sysfs_line(os.path.join(iface_dir, "bInterfaceNumber"))
+        if iface_str:
+            try:
+                iface_num = int(iface_str, 16)
+            except ValueError:
+                pass
+        else:
+            phys_m = re.search(r"HID_PHYS=.*/input(\d+)", uevent)
+            if phys_m:
+                iface_num = int(phys_m.group(1))
+
+        manufacturer = _read_sysfs_line(os.path.join(usb_dir, "manufacturer"))
+        product = _read_sysfs_line(os.path.join(usb_dir, "product"))
+        if not serial:
+            serial = _read_sysfs_line(os.path.join(usb_dir, "serial"))
+        if not product:
+            if manufacturer and hid_name.lower().startswith(manufacturer.lower() + " "):
+                product = hid_name[len(manufacturer) :].strip()
+            else:
+                product = hid_name
+
+        usage_page, usage = _parse_top_level_usage(descriptor)
+        dev_node = "/dev/" + os.path.basename(syspath)
+        result.append(
+            {
+                "path": dev_node.encode("utf-8"),
+                "vendor_id": vid,
+                "product_id": pid,
+                "serial_number": serial,
+                "manufacturer_string": manufacturer,
+                "product_string": product,
+                "usage_page": usage_page,
+                "usage": usage,
+                "interface_number": iface_num,
+            }
+        )
+    return result
+
+
+class _LinuxHidrawDevice:
+    """Обёртка над /dev/hidraw* с интерфейсом hid.device()."""
+
+    def __init__(self) -> None:
+        self._fd: int | None = None
+
+    def open_path(self, path: bytes | str) -> None:
+        if isinstance(path, bytes):
+            path = path.decode("utf-8", "replace")
+        self._fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+
+    def send_feature_report(self, data: bytes | bytearray) -> int:
+        if self._fd is None or fcntl is None:
+            return -1
+        buf = bytearray(data)
+        fcntl.ioctl(self._fd, HIDIOCSFEATURE(len(buf)), buf, True)
+        return len(buf)
+
+    def get_feature_report(self, report_id: int, length: int) -> bytes:
+        if self._fd is None or fcntl is None:
+            return b""
+        buf = bytearray(length)
+        buf[0] = report_id & 0xFF
+        fcntl.ioctl(self._fd, HIDIOCGFEATURE(length), buf, True)
+        return bytes(buf)
+
+    def write(self, data: bytes | bytearray) -> int:
+        if self._fd is None:
+            return -1
+        payload = bytes(data)
+        try:
+            return os.write(self._fd, payload)
+        except OSError:
+            # Если репорт без report ID, а буфер начинается с 0x00, пробуем без ведущего нуля.
+            if len(payload) > 1 and payload[0] == 0:
+                return os.write(self._fd, payload[1:])
+            raise
+
+    def read(self, length: int, timeout_ms: int = 250) -> bytes:
+        if self._fd is None:
+            return b""
+        ready, _, _ = select.select([self._fd], [], [], max(0.0, timeout_ms / 1000.0))
+        if not ready:
+            return b""
+        try:
+            return os.read(self._fd, length)
+        except BlockingIOError:
+            return b""
+
+    def close(self) -> None:
+        if self._fd is not None:
+            try:
+                os.close(self._fd)
+            finally:
+                self._fd = None
+
+
+def _enumerate_hid_devices() -> list[dict]:
+    real_hid = sys.modules.get("hid")
+    if (
+        sys.platform.startswith("linux")
+        and (hid is None or hid is real_hid)
+        and os.path.isdir("/sys/class/hidraw")
+    ):
+        nodes = _enumerate_linux_hidraw()
+        if nodes or hid is None:
+            return nodes
+    if hid is None:
+        return []
+    return list(hid.enumerate())
+
+
+def _open_hid_device(path: bytes | str):
+    if isinstance(path, (bytes, str)):
+        path_str = path.decode("utf-8", "replace") if isinstance(path, bytes) else path
+        if sys.platform.startswith("linux") and path_str.startswith("/dev/hidraw"):
+            dev = _LinuxHidrawDevice()
+            dev.open_path(path_str)
+            return dev
+    if hid is None:
+        raise RuntimeError("модуль hid недоступен")
+    dev = hid.device()
+    dev.open_path(path)
+    return dev
+
+
+# ---------------------------------------------------------------------------
 # Запросы к устройству
 # ---------------------------------------------------------------------------
 
@@ -702,6 +913,7 @@ def read_xctech_battery(dev, trace: list[str] | None = None) -> Reading | None:
     """Read battery from an XCTECH mouse receiver via its 33-byte endpoint."""
     query = bytearray(33)
     query[1] = 0x10
+    offline_reading: Reading | None = None
     for attempt in range(2):
         try:
             written = int(dev.write(bytes(query)))
@@ -709,29 +921,32 @@ def read_xctech_battery(dev, trace: list[str] | None = None) -> Reading | None:
             written = 0
             if trace is not None:
                 trace.append(f"tx#{attempt + 1} error={type(exc).__name__}: {exc}")
-        if written == len(query):
+        if written >= len(query) - 1 and written > 0:
             if trace is not None:
-                trace.append(f"tx#{attempt + 1}=33/33")
+                trace.append(f"tx#{attempt + 1}={written}/33")
             deadline = time.monotonic() + 0.6
             while time.monotonic() < deadline:
                 frame = _read(dev, 33, 200)
                 if frame and trace is not None and len(trace) < 6:
                     trace.append(f"rx({len(frame)})={frame[:16].hex()}")
-                reading = parse_xctech_battery(frame)
+                reading = parse_xctech_battery(frame) or parse_ajazz_event(frame)
                 if reading is not None:
                     if trace is not None:
                         trace.append(
                             f"decoded={reading.model} level={reading.level} "
                             f"charging={reading.charging} online={reading.online}"
                         )
-                    return reading
+                    if reading.online:
+                        return reading
+                    offline_reading = reading
+                    break
                 if frame and trace is not None and len(trace) < 6:
                     trace.append("rx=unrecognized")
         elif trace is not None:
             trace.append(f"tx#{attempt + 1}={written}/33")
         if attempt == 0:
             time.sleep(0.2)
-    return None
+    return offline_reading
 
 
 # ---------------------------------------------------------------------------
@@ -886,8 +1101,11 @@ def _protocols_for(
         interface_number = int(info.get("interface_number") or -1)
         # On 249A:5C2F the 33-byte in/out report is MI_02, which hidapi
         # exposes as generic desktop usage 0/0 rather than FF01:0010.
-        if (usage_page, usage) == (0xFF01, 0x0010) or (
-            interface_number == 2 and (usage_page, usage) == (0x0001, 0x0000)
+        if (
+            (usage_page, usage) == (0xFF01, 0x0010)
+            or usage_page >= 0xFF00
+            or interface_number == 2
+            or (interface_number < 0 and (usage_page, usage) == (0x0001, 0x0000))
         ):
             return [("xctech-0x10", read_xctech_battery)]
         return []
@@ -962,7 +1180,9 @@ class VendorHidSource:
         self._last_summary: tuple[int, int] | None = None
 
     def poll(self) -> list[dict]:
-        if hid is None:
+        if hid is None and not (
+            sys.platform.startswith("linux") and os.path.isdir("/sys/class/hidraw")
+        ):
             return []
         now = time.monotonic()
         if self._cache and now - self._last_scan < self.MIN_INTERVAL:
@@ -970,7 +1190,7 @@ class VendorHidSource:
         self._last_scan = now
 
         try:
-            infos = list(hid.enumerate())
+            infos = _enumerate_hid_devices()
         except Exception as exc:  # noqa: BLE001
             log(f"vendor: enumerate не удался: {exc}")
             return [dict(state) for state in self._cache.values()]
@@ -1075,6 +1295,7 @@ class VendorHidSource:
             ),
         )
         cached = self._protocol_cache.get(key)
+        offline_reading: Reading | None = None
         if cached is not None:
             cached_path, cached_name = cached
             cached_info = next(
@@ -1090,11 +1311,13 @@ class VendorHidSource:
                     ),
                     None,
                 )
-                reading = self._read_protocols(
-                    key, cached_info, [cached_protocol]
-                )
-                if reading is not None:
-                    return reading
+                if cached_protocol is not None:
+                    reading = self._read_protocols(
+                        key, cached_info, [cached_protocol]
+                    )
+                    if reading is not None and reading.online:
+                        return reading
+                    offline_reading = reading
             self._protocol_cache.pop(key, None)
 
         for info in ordered:
@@ -1103,8 +1326,11 @@ class VendorHidSource:
                 continue
             reading = self._read_protocols(key, info, protocols)
             if reading is not None:
-                return reading
-        return None
+                if reading.online:
+                    return reading
+                if offline_reading is None:
+                    offline_reading = reading
+        return offline_reading
 
     def _read_protocols(
         self,
@@ -1116,13 +1342,13 @@ class VendorHidSource:
         if not path:
             return None
         try:
-            dev = hid.device()
-            dev.open_path(path)
+            dev = _open_hid_device(path)
         except Exception as exc:  # noqa: BLE001
             if self.debug:
                 print(f"[vendor] {path}: не открылся: {exc}", flush=True)
             return None
 
+        offline_reading: Reading | None = None
         try:
             for name, func in protocols:
                 try:
@@ -1135,6 +1361,11 @@ class VendorHidSource:
                     continue
 
                 reading.protocol = reading.protocol or name
+                if not reading.online:
+                    if offline_reading is None:
+                        offline_reading = reading
+                    continue
+
                 self._protocol_cache[key] = (path, name)
                 if self.debug:
                     print(
@@ -1148,7 +1379,7 @@ class VendorHidSource:
                 dev.close()
             except Exception:  # noqa: BLE001
                 pass
-        return None
+        return offline_reading
 
     def _read_ajazz_legacy(self, group: list[dict]) -> Reading | None:
         """Парная схема AJ139 Pro rev1: FF02:0002 — запрос, FF01:0000 — ответ."""
@@ -1173,8 +1404,7 @@ class VendorHidSource:
                 path = info.get("path")
                 if not path:
                     return None
-                dev = hid.device()
-                dev.open_path(path)
+                dev = _open_hid_device(path)
                 handles.append(dev)
             return read_ajazz_legacy(handles[0], handles[1])
         except Exception as exc:  # noqa: BLE001
@@ -1211,10 +1441,12 @@ class VendorHidSource:
 
 def diagnose() -> list[str]:
     """Строки для diagnose.txt: что видно и что ответило устройство."""
-    if hid is None:
+    if hid is None and not (
+        sys.platform.startswith("linux") and os.path.isdir("/sys/class/hidraw")
+    ):
         return ["vendor: модуль hid не установлен"]
     try:
-        infos = list(hid.enumerate())
+        infos = _enumerate_hid_devices()
     except Exception as exc:  # noqa: BLE001
         return [f"vendor: enumerate не удался: {exc}"]
 
@@ -1268,8 +1500,7 @@ def diagnose() -> list[str]:
                 lines.append(head + " -> нет path")
                 continue
             try:
-                dev = hid.device()
-                dev.open_path(path)
+                dev = _open_hid_device(path)
             except Exception as exc:  # noqa: BLE001
                 lines.append(head + f" -> не открылся: {exc}")
                 continue
