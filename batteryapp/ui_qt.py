@@ -42,6 +42,8 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QSlider,
+    QSpinBox,
     QStyle,
     QSystemTrayIcon,
     QToolButton,
@@ -50,7 +52,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import __version__, autostart, paths
-from .core import Notifier, create_monitor
+from .core import Notifier, create_monitor, get_notify_threshold, set_notify_threshold
 from .logging_util import log
 from .resources import icon_path
 
@@ -85,96 +87,155 @@ CSS = """
 QWidget {
     font-family: "Inter", "Segoe UI", "Cantarell", sans-serif;
     font-size: 13px;
-    color: #f2f2f2;
+    color: #f4f6fb;
 }
 QMainWindow, QDialog, QWidget#content, QScrollArea {
-    background-color: #141414;
+    background-color: #0f111a;
 }
-QFrame#card {
-    background-color: #1e1e1e;
-    border: 1px solid #2c2c2c;
+QFrame#headerBar {
+    background-color: #161926;
+    border: 1px solid #24293d;
     border-radius: 18px;
 }
+QFrame#thresholdPanel {
+    background-color: #1c2133;
+    border: 1px solid #2d3450;
+    border-radius: 14px;
+}
+QLabel#thresholdCaption {
+    color: #9ba5c4;
+    font-size: 11px;
+    font-weight: 700;
+}
+QSpinBox#thresholdSpin {
+    background-color: #121521;
+    border: 1px solid #323a57;
+    border-radius: 8px;
+    padding: 3px 8px;
+    color: #b4c2ff;
+    font-size: 13px;
+    font-weight: 700;
+}
+QSpinBox#thresholdSpin:focus {
+    border-color: #6b6fff;
+}
+QSlider#thresholdSlider::groove:horizontal {
+    height: 6px;
+    background: #272d43;
+    border-radius: 3px;
+}
+QSlider#thresholdSlider::sub-page:horizontal {
+    background: #6b6fff;
+    border-radius: 3px;
+}
+QSlider#thresholdSlider::handle:horizontal {
+    background: #eef1ff;
+    border: 2px solid #6b6fff;
+    width: 14px;
+    height: 14px;
+    margin: -5px 0;
+    border-radius: 8px;
+}
+QSlider#thresholdSlider::handle:horizontal:hover {
+    background: #ffffff;
+}
+QFrame#card {
+    background-color: #171a26;
+    border: 1px solid #252b3f;
+    border-radius: 20px;
+}
 QFrame#card:hover {
-    background-color: #232323;
-    border-color: #3a3a3a;
+    background-color: #1c2030;
+    border-color: #3b4466;
 }
 QFrame#card[charging="true"] {
-    background-color: #222237;
+    background-color: #1d203a;
     border: 2px solid #6b6fff;
 }
 QFrame#card[low="true"] {
-    border-color: #e01c24;
+    background-color: #261822;
+    border: 2px solid #e01c24;
 }
 QLabel#heroTitle {
     font-size: 26px;
     font-weight: 800;
+    color: #ffffff;
 }
 QLabel#heroSub {
-    color: #a8a8a8;
+    color: #9ba5c4;
     font-size: 13px;
 }
 QLabel#kind {
-    color: #b8b8b8;
+    color: #8f9bb8;
     font-size: 11px;
     font-weight: 700;
+    letter-spacing: 0.6px;
 }
 QLabel#model {
-    font-size: 17px;
-    font-weight: 700;
+    font-size: 18px;
+    font-weight: 800;
+    color: #ffffff;
 }
 QLabel#detailText {
-    color: #9a9a9a;
+    color: #919bb5;
     font-size: 12px;
 }
 QLabel#chip {
     font-size: 12px;
-    font-weight: 600;
+    font-weight: 700;
+    border-radius: 10px;
+    padding: 4px 10px;
 }
 QLabel#chip[state="online"] {
+    background-color: rgba(47, 194, 125, 0.14);
     color: #2fc27d;
 }
 QLabel#chip[state="offline"] {
+    background-color: rgba(245, 166, 35, 0.14);
     color: #f5a623;
 }
 QLabel#chip[state="charging"] {
-    color: #8f92ff;
-    font-size: 14px;
-    font-weight: 700;
+    background-color: rgba(107, 111, 255, 0.20);
+    color: #9fa2ff;
+    font-size: 13px;
+    font-weight: 800;
 }
 QLabel#chip[state="charged"] {
+    background-color: rgba(47, 194, 125, 0.20);
     color: #2fc27d;
-    font-size: 14px;
-    font-weight: 700;
+    font-size: 13px;
+    font-weight: 800;
 }
 QLabel#chip[state="muted"] {
+    background-color: rgba(138, 138, 138, 0.12);
     color: #8a8a8a;
 }
 QLabel#chevron {
-    color: #8a8a8a;
+    color: #6f7a99;
     font-size: 26px;
 }
 QToolButton#iconButton {
-    background-color: transparent;
-    border: none;
-    border-radius: 8px;
-    padding: 4px 8px;
+    background-color: #1c2133;
+    border: 1px solid #2a314a;
+    border-radius: 10px;
+    padding: 6px 10px;
     font-size: 18px;
 }
 QToolButton#iconButton:hover {
-    background-color: #2a2a2a;
+    background-color: #262d47;
+    border-color: #3f4a73;
 }
 QFrame#tile {
-    background-color: #1e1e1e;
-    border: 1px solid #2c2c2c;
-    border-radius: 12px;
+    background-color: #171a26;
+    border: 1px solid #252b3f;
+    border-radius: 14px;
 }
 QLabel#tileValue {
     font-size: 18px;
-    font-weight: 700;
+    font-weight: 800;
 }
 QLabel#tileCaption {
-    color: #9a9a9a;
+    color: #919bb5;
     font-size: 11px;
 }
 QLabel#staleNote {
@@ -185,30 +246,31 @@ QLabel#staleNote {
     font-size: 12px;
 }
 QLabel#hint {
-    color: #8a8a8a;
+    color: #7d87a3;
     font-size: 12px;
 }
 QLabel#footerChip {
-    background-color: #1e2a4a;
-    color: #9fb4ff;
+    background-color: #1e2540;
+    border: 1px solid #2f3b69;
+    color: #a9bcff;
     border-radius: 10px;
-    padding: 4px 10px;
+    padding: 4px 12px;
     font-size: 11px;
-    font-weight: 600;
+    font-weight: 700;
 }
 QLabel#footerText {
-    color: #8a8a8a;
+    color: #7d87a3;
     font-size: 11px;
 }
 QComboBox {
-    background-color: #1e1e1e;
-    border: 1px solid #2c2c2c;
+    background-color: #171a26;
+    border: 1px solid #252b3f;
     border-radius: 8px;
     padding: 4px 10px;
     min-width: 110px;
 }
 QComboBox QAbstractItemView {
-    background-color: #1e1e1e;
+    background-color: #171a26;
     selection-background-color: #2f2f4a;
 }
 QScrollBar:vertical {
@@ -217,7 +279,7 @@ QScrollBar:vertical {
     margin: 0;
 }
 QScrollBar::handle:vertical {
-    background: #3a3a3a;
+    background: #2d3450;
     border-radius: 5px;
     min-height: 30px;
 }
@@ -225,20 +287,21 @@ QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
     height: 0;
 }
 QMenu {
-    background-color: #1e1e1e;
-    border: 1px solid #2c2c2c;
-    padding: 4px;
+    background-color: #171a26;
+    border: 1px solid #252b3f;
+    border-radius: 10px;
+    padding: 6px;
 }
 QMenu::item {
-    padding: 6px 22px 6px 14px;
+    padding: 7px 22px 7px 14px;
     border-radius: 6px;
 }
 QMenu::item:selected {
-    background-color: #2f2f4a;
+    background-color: #2b3252;
 }
 QMenu::separator {
     height: 1px;
-    background: #2c2c2c;
+    background: #252b3f;
     margin: 4px 8px;
 }
 """
@@ -270,9 +333,10 @@ def gauge_color(level: int | None, charging: bool, online: bool) -> QColor:
         return ACCENT_COLOR
     if not online:
         return OFF_COLOR
-    if level is not None and level <= 15:
+    threshold = Notifier.THRESHOLD
+    if level is not None and level <= threshold:
         return LOW_COLOR
-    if level is not None and level <= 30:
+    if level is not None and level <= max(30, threshold + 15):
         return WARN_COLOR
     return OK_COLOR
 
@@ -659,7 +723,8 @@ class DeviceCard(QFrame):
         self.chip = QLabel("")
         self.chip.setObjectName("chip")
         self.chip.setProperty("state", "muted")
-        info.addWidget(self.chip)
+        self.chip.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+        info.addWidget(self.chip, 0, Qt.AlignLeft)
 
         layout.addLayout(info, 1)
 
@@ -706,7 +771,9 @@ class DeviceCard(QFrame):
         self.setProperty("charging", "true" if charging else "false")
         self.setProperty(
             "low",
-            "true" if level is not None and level <= 15 and not charging else "false",
+            "true"
+            if level is not None and level <= Notifier.THRESHOLD and not charging
+            else "false",
         )
         _repolish(self)
 
@@ -1024,19 +1091,58 @@ class MainWindow(QMainWindow):
         root.setContentsMargins(20, 18, 20, 14)
         root.setSpacing(14)
 
-        top = QHBoxLayout()
-        top.setSpacing(14)
+        header_bar = QFrame()
+        header_bar.setObjectName("headerBar")
+        top = QHBoxLayout(header_bar)
+        top.setContentsMargins(18, 14, 18, 14)
+        top.setSpacing(16)
         title_box = QVBoxLayout()
-        title_box.setSpacing(1)
+        title_box.setSpacing(2)
         hero_title = QLabel(APP_NAME)
         hero_title.setObjectName("heroTitle")
-        hero_sub = QLabel(
-            f"Батареи беспроводных устройств · оповещение при {Notifier.THRESHOLD}%"
+        current_threshold = (
+            getattr(getattr(self.monitor, "notifier", None), "threshold", None)
+            or get_notify_threshold()
         )
-        hero_sub.setObjectName("heroSub")
+        self.hero_sub = QLabel(
+            f"Мониторинг беспроводных устройств · уведомление при {current_threshold}%"
+        )
+        self.hero_sub.setObjectName("heroSub")
         title_box.addWidget(hero_title)
-        title_box.addWidget(hero_sub)
+        title_box.addWidget(self.hero_sub)
         top.addLayout(title_box, 1)
+
+        threshold_panel = QFrame()
+        threshold_panel.setObjectName("thresholdPanel")
+        threshold_layout = QHBoxLayout(threshold_panel)
+        threshold_layout.setContentsMargins(12, 8, 12, 8)
+        threshold_layout.setSpacing(10)
+        threshold_caption = QLabel("УВЕДОМЛЕНИЕ ПРИ")
+        threshold_caption.setObjectName("thresholdCaption")
+        threshold_layout.addWidget(threshold_caption)
+
+        self.threshold_slider = QSlider(Qt.Horizontal)
+        self.threshold_slider.setObjectName("thresholdSlider")
+        self.threshold_slider.setRange(5, 80)
+        self.threshold_slider.setSingleStep(5)
+        self.threshold_slider.setPageStep(5)
+        self.threshold_slider.setFixedWidth(120)
+        self.threshold_slider.setValue(current_threshold)
+        self.threshold_slider.setToolTip("Порог заряда для отправки уведомления")
+        threshold_layout.addWidget(self.threshold_slider)
+
+        self.threshold_spin = QSpinBox()
+        self.threshold_spin.setObjectName("thresholdSpin")
+        self.threshold_spin.setRange(5, 80)
+        self.threshold_spin.setSingleStep(5)
+        self.threshold_spin.setSuffix("%")
+        self.threshold_spin.setValue(current_threshold)
+        self.threshold_spin.setToolTip("Порог заряда для отправки уведомления")
+        threshold_layout.addWidget(self.threshold_spin)
+
+        self.threshold_slider.valueChanged.connect(self._on_threshold_changed)
+        self.threshold_spin.valueChanged.connect(self._on_threshold_changed)
+        top.addWidget(threshold_panel, 0, Qt.AlignVCenter)
 
         refresh_button = QToolButton()
         refresh_button.setObjectName("iconButton")
@@ -1045,7 +1151,7 @@ class MainWindow(QMainWindow):
             self.style().standardIcon(QStyle.SP_BrowserReload)
         )
         refresh_button.clicked.connect(self.refresh_now)
-        top.addWidget(refresh_button, 0, Qt.AlignTop)
+        top.addWidget(refresh_button, 0, Qt.AlignVCenter)
 
         self.menu = QMenu(self)
         self.autostart_action = QAction("Запускать при входе", self)
@@ -1064,8 +1170,8 @@ class MainWindow(QMainWindow):
         menu_button.setPopupMode(QToolButton.InstantPopup)
         menu_button.setMenu(self.menu)
         menu_button.setToolTip("Меню")
-        top.addWidget(menu_button, 0, Qt.AlignTop)
-        root.addLayout(top)
+        top.addWidget(menu_button, 0, Qt.AlignVCenter)
+        root.addWidget(header_bar)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -1106,9 +1212,9 @@ class MainWindow(QMainWindow):
         root.addWidget(scroll, 1)
 
         footer = QHBoxLayout()
-        threshold = QLabel(f"Порог {Notifier.THRESHOLD}%")
-        threshold.setObjectName("footerChip")
-        footer.addWidget(threshold, 0, Qt.AlignLeft)
+        self.threshold_chip = QLabel(f"Порог {current_threshold}%")
+        self.threshold_chip.setObjectName("footerChip")
+        footer.addWidget(self.threshold_chip, 0, Qt.AlignLeft)
         version = QLabel(f"v{__version__}")
         version.setObjectName("footerText")
         footer.addWidget(version, 0, Qt.AlignLeft)
@@ -1125,10 +1231,10 @@ class MainWindow(QMainWindow):
         self.timer.timeout.connect(self._tick)
         self.timer.start(1000)
 
-        # Раз в минуту пишем историю и проверяем порог уведомлений.
+        # Каждые 5 секунд проверяем порог уведомлений и записываем изменения.
         self.heartbeat = QTimer(self)
         self.heartbeat.timeout.connect(self._heartbeat)
-        self.heartbeat.start(60_000)
+        self.heartbeat.start(5_000)
         self._tick()
 
     def _heartbeat(self) -> None:
@@ -1164,7 +1270,25 @@ class MainWindow(QMainWindow):
         self._quitting = True
         QApplication.quit()
 
-    # -- меню -------------------------------------------------------------
+    # -- меню и настройки -------------------------------------------------
+
+    def _on_threshold_changed(self, value: int) -> None:
+        value = max(5, min(80, int(value)))
+        for widget in (self.threshold_slider, self.threshold_spin):
+            if widget.value() != value:
+                blocked = widget.blockSignals(True)
+                widget.setValue(value)
+                widget.blockSignals(blocked)
+        setter = getattr(self.monitor, "set_threshold", None)
+        if callable(setter):
+            value = setter(value)
+        else:
+            value = set_notify_threshold(value)
+        self.hero_sub.setText(
+            f"Мониторинг беспроводных устройств · уведомление при {value}%"
+        )
+        self.threshold_chip.setText(f"Порог {value}%")
+        self._tick()
 
     def _toggle_autostart(self, checked: bool) -> None:
         if not autostart.set_enabled(checked):

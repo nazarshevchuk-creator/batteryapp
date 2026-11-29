@@ -183,8 +183,8 @@ class MonitorFactoryTests(unittest.TestCase):
             self.assertIsInstance(monitor, core.Monitor)
 
     def test_auxiliary_sources_have_separate_refresh_rates(self):
-        self.assertEqual(windows.WindowsHidBatterySource.SCAN_INTERVAL, 5)
-        self.assertEqual(windows.WindowsBluetoothSource.SCAN_INTERVAL, 10)
+        self.assertEqual(windows.WindowsHidBatterySource.SCAN_INTERVAL, 2.0)
+        self.assertEqual(windows.WindowsBluetoothSource.SCAN_INTERVAL, 5.0)
 
     def test_external_device_tolerates_transient_scan_misses(self):
         class FakeSource:

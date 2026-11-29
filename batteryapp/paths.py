@@ -21,6 +21,7 @@ CONFIG_DIR = config_dir()
 HISTORY_PATH = CONFIG_DIR / "history.json"
 LAST_KNOWN_PATH = CONFIG_DIR / "last_known.json"
 NOTIFIER_PATH = CONFIG_DIR / "state.json"
+SETTINGS_PATH = CONFIG_DIR / "settings.json"
 LOG_PATH = CONFIG_DIR / "volt.log"
 DIAGNOSE_PATH = CONFIG_DIR / "diagnose.txt"
 

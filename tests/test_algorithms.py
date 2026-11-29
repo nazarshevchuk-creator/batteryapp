@@ -161,7 +161,23 @@ class KeyboardDecisionTests(unittest.TestCase):
         )
         self.assertEqual(decision.level, 40)
         self.assertFalse(decision.charging)
-        self.assertEqual(decision.wait, 5)
+        self.assertEqual(decision.wait, 2.0)
+
+    def test_wireless_charging_from_receiver_reply(self):
+        reading = core.KbReading(
+            node=core.HidrawInfo(
+                path="/dev/hidraw9", vid=0x3151, pid=0x4011, name="2.4G Wireless Keyboard", descriptor=b""
+            ),
+            level=64,
+            online=True,
+            status="заряжается",
+            charging=True,
+        )
+        decision = core.decide_keyboard_state([reading], wired=False, last_level=64)
+        self.assertTrue(decision.charging)
+        self.assertTrue(decision.online)
+        self.assertEqual(decision.level, 64)
+        self.assertEqual(decision.status, "заряжается")
 
     def test_wired_charges_and_keeps_last(self):
         decision = core.decide_keyboard_state([], wired=True, last_level=85)
@@ -289,6 +305,17 @@ class NotifierTests(unittest.TestCase):
         winotify.Notification.assert_called_once()
         self.assertIn("осталось 15%", winotify.Notification.call_args.kwargs["title"])
         toast.show.assert_called_once_with()
+
+    def test_custom_threshold_persists_and_triggers(self):
+        settings_path = os.path.join(self.tmp.name, "settings.json")
+        with mock.patch.object(core, "SETTINGS_PATH", settings_path):
+            self.assertEqual(self.notifier.set_threshold(35), 35)
+            self.assertEqual(core.get_notify_threshold(), 35)
+            self.check(36)
+            self.assertEqual(len(self.calls), 0)
+            self.check(35)
+            self.assertEqual(len(self.calls), 1)
+            self.notifier.set_threshold(15)
 
 
 if __name__ == "__main__":

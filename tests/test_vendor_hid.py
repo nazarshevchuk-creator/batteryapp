@@ -144,6 +144,24 @@ class AjazzParserTests(unittest.TestCase):
         self.assertIsNotNone(reading)
         self.assertEqual(reading.level, 100)
 
+    def test_status_charging(self):
+        reading = vendor_hid.parse_ajazz_status(
+            bytes([0x05, 0x00, 0x00, 0x40, 0x01, 0x00, 0x01, 0x02])
+        )
+        self.assertIsNotNone(reading)
+        self.assertEqual(reading.level, 64)
+        self.assertTrue(reading.charging)
+
+    def test_modern_event_bare_charging_and_offline(self):
+        charging = vendor_hid.parse_ajazz_event(bytes([0xC0, 0x01, 0xFF, 0x01]))
+        self.assertIsNotNone(charging)
+        self.assertTrue(charging.charging)
+        self.assertIsNone(charging.level)
+
+        offline = vendor_hid.parse_ajazz_event(bytes([0xC0, 0x00, 0x00, 0x00]))
+        self.assertIsNotNone(offline)
+        self.assertFalse(offline.online)
+
     def test_zero_is_not_a_level(self):
         self.assertIsNone(
             vendor_hid.parse_ajazz_status(
@@ -732,17 +750,6 @@ class VendorSourceTests(unittest.TestCase):
             fake.read_frame = away_reply
             source._last_scan -= source.MIN_INTERVAL + 1
             states = source.poll()
-            self.assertTrue(states[0]["online"])
-
-            pending_key = next(iter(source._pending_offline))
-            _, online_state, offline_state = source._pending_offline[pending_key]
-            source._pending_offline[pending_key] = (
-                vendor_hid.time.monotonic() - source.OFFLINE_CONFIRMATION,
-                online_state,
-                offline_state,
-            )
-            source._last_scan -= source.MIN_INTERVAL + 1
-            states = source.poll()
 
         self.assertEqual(len(states), 1)
         self.assertFalse(states[0]["online"])
@@ -751,6 +758,7 @@ class VendorSourceTests(unittest.TestCase):
 
     def test_pending_offline_expires_if_receiver_stops_responding(self):
         source = vendor_hid.VendorHidSource()
+        source.OFFLINE_CONFIRMATION = 2.0
         key = "vendor:mouse"
         online = {"key": key, "online": True, "level": 73}
         offline = {
@@ -777,6 +785,7 @@ class VendorSourceTests(unittest.TestCase):
 
     def test_online_reply_cancels_pending_offline(self):
         source = vendor_hid.VendorHidSource()
+        source.OFFLINE_CONFIRMATION = 2.0
         key = "vendor:mouse"
         online = {"key": key, "online": True, "level": 73}
         offline = {"key": key, "online": False, "level": None}

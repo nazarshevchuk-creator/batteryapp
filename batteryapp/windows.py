@@ -35,6 +35,7 @@ from .core import (
     load_last_known,
     parse_mouse_frame,
     save_last_known,
+    set_notify_threshold,
 )
 from .logging_util import log
 from .sources import classify_kind, is_audio, make_state, merge_states
@@ -89,7 +90,7 @@ def _device_key(prefix: str, info: dict) -> str:
 # ---------------------------------------------------------------------------
 
 class WindowsMouseReader:
-    SILENT_AFTER = 15.0
+    SILENT_AFTER = 6.0
 
     def __init__(self, debug: bool = False):
         self.debug = debug
@@ -414,11 +415,24 @@ class WindowsKeyboardReader:
             return KbReading(self._info(info), None, False, "неизвестный ответ клавиатуры")
 
         level = reply[2]
+        charging = len(reply) > 3 and reply[3] == 1
         offline = reply[4]
         if 1 <= level <= 100:
-            return KbReading(self._info(info), level, offline == 0, "")
-        if offline == 0:
-            return KbReading(self._info(info), None, True, "уровень ещё не получен")
+            return KbReading(
+                self._info(info),
+                level,
+                offline == 0 or charging,
+                "заряжается" if charging else "",
+                charging=charging,
+            )
+        if offline == 0 or charging:
+            return KbReading(
+                self._info(info),
+                None,
+                True,
+                "заряжается" if charging else "уровень ещё не получен",
+                charging=charging,
+            )
         return KbReading(self._info(info), None, False, "не в сети")
 
     @staticmethod
@@ -438,7 +452,7 @@ class WindowsKeyboardReader:
 
 class WindowsBluetoothSource:
     name = "windows-bluetooth"
-    SCAN_INTERVAL = 10.0
+    SCAN_INTERVAL = 5.0
 
     def poll(self) -> list[dict]:
         if sys.platform != "win32":
@@ -518,7 +532,7 @@ class WindowsBluetoothSource:
 
 class WindowsHidBatterySource:
     name = "windows-hid"
-    SCAN_INTERVAL = 5.0
+    SCAN_INTERVAL = 2.0
 
     def poll(self) -> list[dict]:
         if hid is None or sys.platform != "win32":
@@ -603,11 +617,11 @@ class WindowsHidBatterySource:
 # ---------------------------------------------------------------------------
 
 class WindowsMonitor:
-    EXTERNAL_SCAN_INTERVAL = 2.0
-    AUXILIARY_SCAN_INTERVAL = 10.0
-    EXTERNAL_OFFLINE_GRACE = 20.0
-    MOUSE_OFFLINE_GRACE = 4.0
-    KEYBOARD_OFFLINE_GRACE = 30.0
+    EXTERNAL_SCAN_INTERVAL = 1.0
+    AUXILIARY_SCAN_INTERVAL = 5.0
+    EXTERNAL_OFFLINE_GRACE = 10.0
+    MOUSE_OFFLINE_GRACE = 2.0
+    KEYBOARD_OFFLINE_GRACE = 8.0
     EXTERNAL_KEEP = 3600.0
 
     def __init__(self, debug: bool = False, notify: bool = True, history: bool = True):
@@ -824,6 +838,14 @@ class WindowsMonitor:
         for key, state in merge_states(external + auxiliary).items():
             snap[key] = state
         return snap
+
+    def set_threshold(self, threshold: int) -> int:
+        if self.notifier is not None:
+            value = self.notifier.set_threshold(threshold)
+        else:
+            value = set_notify_threshold(threshold)
+        self.tick()
+        return value
 
     def tick(self) -> None:
         for state in self.snapshot().values():

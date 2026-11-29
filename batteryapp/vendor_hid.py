@@ -161,6 +161,13 @@ def parse_mchose_hub(frame: bytes, report_id: int) -> Reading | None:
     if len(data) >= 6 and data[0] == 0x4A and data[1] == 0x01 and data[3] == 0x02:
         level = data[4]
         charge = data[5]
+        if charge in (0x10, 0x11):
+            return Reading(
+                level=None if level >= 100 or not _plausible(level) else level,
+                charging=True,
+                status="заряжается",
+                protocol=f"mchose-hub{report_id:02x}",
+            )
         if _plausible(level) and charge != 0xFF:
             return Reading(
                 level=level,
@@ -310,7 +317,13 @@ def parse_ajazz_status(frame: bytes) -> Reading | None:
             return None
         level = frame[3]
         if _plausible(level):
-            return Reading(level=level, protocol="ajazz-0x05-shared")
+            charging = frame[4] == 1
+            return Reading(
+                level=level,
+                charging=charging,
+                status="заряжается" if charging else "",
+                protocol="ajazz-0x05-shared",
+            )
         return None
 
     index = 3 if frame[0] == 0x05 else 2
@@ -321,7 +334,18 @@ def parse_ajazz_status(frame: bytes) -> Reading | None:
     level = frame[index]
     if not _plausible(level):
         return None
-    return Reading(level=level, protocol="ajazz-0x05")
+    charging = (
+        len(frame) > index + 4
+        and frame[index + 4] in (2, 3)
+        and frame[index + 1] == 1
+        and frame[index + 2] == 0
+    )
+    return Reading(
+        level=level,
+        charging=charging,
+        status="заряжается" if charging else "",
+        protocol="ajazz-0x05",
+    )
 
 
 def parse_ajazz_modern(frame: bytes) -> Reading | None:
@@ -331,20 +355,31 @@ def parse_ajazz_modern(frame: bytes) -> Reading | None:
     флаг зарядки — в байте 13. Модель M129 обязательна: VID/PID у разных
     мышей общие, без неё легко принять чужой ответ за батарею.
     """
-    if len(frame) < 15:
+    if len(frame) < 14:
         return None
-    if frame[0] != 0x00 or frame[1] != 0x10:
+    if frame[0] == 0x00 and frame[1] == 0x10:
+        body = frame[1:]
+    elif frame[0] == 0x10:
+        body = frame
+    else:
         return None
-    if frame[2] != 0x00 or frame[3] != 0x01 or frame[4] < 11:
+    if len(body) < 14 or body[1] != 0x00 or body[2] != 0x01 or body[3] < 11:
         return None
-    if frame[5:9] != b"M129":
+    if body[4:8] != b"M129":
         return None
-    level = frame[14]
+    charge = body[12]
+    level = body[13]
     if level == 0xFF:  # зарядка без достоверного процента
+        if charge != 0:
+            return Reading(
+                level=None,
+                charging=True,
+                status="заряжается",
+                protocol="ajazz-0x10",
+            )
         return None
     if not _plausible(level):
         return None
-    charge = frame[13]
     return Reading(
         level=level,
         charging=charge != 0,
@@ -354,15 +389,35 @@ def parse_ajazz_modern(frame: bytes) -> Reading | None:
 
 
 def parse_ajazz_event(frame: bytes) -> Reading | None:
-    """Событие ``00 C0 <link> <level> <flag>`` того же AJ139 Pro."""
-    if len(frame) < 5 or frame[0] != 0x00 or frame[1] != 0xC0:
+    """Событие ``00 C0 <link> <level> <flag>`` или ``C0 <link> <level> <flag>``."""
+    if len(frame) >= 5 and frame[0] == 0x00 and frame[1] == 0xC0:
+        body = frame[1:]
+    elif len(frame) >= 4 and frame[0] == 0xC0:
+        body = frame
+    else:
         return None
-    if frame[2] != 0x01:
+    if body[1] == 0x00:
+        return Reading(
+            level=None,
+            online=False,
+            status="мышь отключена",
+            protocol="ajazz-0xc0",
+        )
+    if body[1] != 0x01:
         return None
-    level = frame[3]
-    if level == 0xFF or not _plausible(level):
+    level = body[2]
+    charge = body[3]
+    if level == 0xFF:
+        if charge != 0:
+            return Reading(
+                level=None,
+                charging=True,
+                status="заряжается",
+                protocol="ajazz-0xc0",
+            )
         return None
-    charge = frame[4]
+    if not _plausible(level):
+        return None
     return Reading(
         level=level,
         charging=charge != 0,
@@ -406,13 +461,23 @@ def parse_compx_battery(frame: bytes) -> Reading | None:
     if (sum(frame[:19]) & 0xFF) != frame[19]:
         return None
     level, state = frame[5], frame[6]
-    if not 1 <= level <= 100 or state not in (0x01, 0x10):
+    if state in (0x00, 0xFF) or (level == 0 and state not in (0x10, 0x11)):
+        return Reading(
+            level=None,
+            charging=False,
+            status="не в сети",
+            protocol="compx-0x13",
+            model="Compx 2.4G keyboard receiver",
+            online=False,
+        )
+    if not 1 <= level <= 100 or state not in (0x01, 0x02, 0x10, 0x11):
         return None
-    charging = state == 0x10
+    charging = state in (0x10, 0x11)
+    status = "заряжается" if charging else ("заряжено" if state == 0x02 else "")
     return Reading(
         level=None if charging else level,
         charging=charging,
-        status="заряжается" if charging else "",
+        status=status,
         protocol="compx-0x13",
         model="Compx 2.4G keyboard receiver",
     )
@@ -468,9 +533,17 @@ def parse_xctech_battery(frame: bytes) -> Reading | None:
         return None
 
     level = frame[13]
+    charging = frame[12] == 1
+    if level == 0xFF and charging:
+        return Reading(
+            level=None,
+            charging=True,
+            status="заряжается",
+            protocol="xctech-0x10",
+            model=model,
+        )
     if not 0 <= level <= 100:
         return None
-    charging = frame[12] == 1
     status = "заряжается" if charging else "заряжена" if frame[12] == 2 else ""
     return Reading(
         level=level,
@@ -1168,8 +1241,8 @@ class VendorHidSource:
     """
 
     name = "vendor-hid"
-    MIN_INTERVAL = 1.5
-    OFFLINE_CONFIRMATION = 2.0
+    MIN_INTERVAL = 0.75
+    OFFLINE_CONFIRMATION = 0.0
 
     def __init__(self, debug: bool = False):
         self.debug = debug
@@ -1270,7 +1343,7 @@ class VendorHidSource:
                 continue
 
             previous = self._cache.get(key)
-            if previous and previous.get("online", True):
+            if previous and previous.get("online", True) and self.OFFLINE_CONFIRMATION > 0:
                 self._pending_offline[key] = (now, dict(previous), dict(state))
                 found[key] = dict(previous)
 

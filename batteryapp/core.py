@@ -279,7 +279,7 @@ def parse_mouse_frame(report: bytes) -> tuple[int, int | None, bool, str] | None
 class MouseReader:
     """Слушает status-коллекцию мыши и хранит подтверждённый уровень."""
 
-    SILENT_AFTER = 15.0
+    SILENT_AFTER = 6.0
 
     def __init__(self, debug: bool = False):
         self.debug = debug
@@ -427,6 +427,7 @@ class KbReading:
     level: int | None
     online: bool
     status: str
+    charging: bool = False
 
 
 @dataclass
@@ -450,38 +451,46 @@ def decide_keyboard_state(
     if valid:
         # Сначала онлайн-устройство, затем самое разряженное.
         best = min(valid, key=lambda r: (not r.online, r.level))
+        is_charging = wired or best.charging or any(r.charging for r in valid)
         return KbDecision(
-            online=True if wired else best.online,
+            online=True if is_charging else best.online,
             level=best.level,
-            charging=wired,
-            status="по кабелю" if wired else "",
+            charging=is_charging,
+            status="по кабелю" if wired else ("заряжается" if is_charging else ""),
             model=_short_kb_name(best.node.name),
-            wait=10 if wired else (5 if best.online else 10),
+            wait=2.0 if (best.online or is_charging) else 3.0,
         )
 
     if wired:
         # Проводной K86 заряд не отдаёт — показываем последний известный.
-        return KbDecision(True, last_level, True, "по кабелю", "Attack Shark K86", 10)
+        return KbDecision(True, last_level, True, "по кабелю", "Attack Shark K86", 2.0)
 
     if readings:
-        online = any(r.online for r in readings)
+        is_charging = any(r.charging for r in readings)
+        online = is_charging or any(r.online for r in readings)
         # «Уровень ещё не получен» (ресивер заполняет его не сразу)
         # важнее, чем «нет данных».
         pending = [r for r in readings if r.status == "уровень ещё не получен"]
-        status = pending[0].status if pending else readings[0].status
+        status = (
+            "заряжается"
+            if is_charging
+            else pending[0].status
+            if pending
+            else readings[0].status
+        )
         return KbDecision(
             online=online,
             level=last_level,
-            charging=False,
+            charging=is_charging,
             status=status,
             model=_short_kb_name(readings[0].node.name),
-            wait=5,
+            wait=2.0,
         )
 
     if error:
-        return KbDecision(False, last_level, False, error, None, 5)
+        return KbDecision(False, last_level, False, error, None, 2.0)
 
-    return KbDecision(False, last_level, False, "клавиатура не найдена", None, 10)
+    return KbDecision(False, last_level, False, "клавиатура не найдена", None, 3.0)
 
 
 class KeyboardReader:
@@ -599,16 +608,29 @@ class KeyboardReader:
             return KbReading(node, None, False, "неизвестный ответ клавиатуры")
 
         kb_battery = reply[2]
+        kb_charging = len(reply) > 3 and reply[3] == 1
         kb_offline = reply[4]
         if 1 <= kb_battery <= 100:
             # Заряд есть. Если клавиатура сейчас не в сети (например,
             # работает по кабелю), показываем последний известный уровень,
             # но помечаем как offline.
-            return KbReading(node, kb_battery, kb_offline == 0, "")
-        if kb_offline == 0:
+            return KbReading(
+                node,
+                kb_battery,
+                kb_offline == 0 or kb_charging,
+                "заряжается" if kb_charging else "",
+                charging=kb_charging,
+            )
+        if kb_offline == 0 or kb_charging:
             # Ресивер онлайн, но ещё не заполнил уровень (бывает сразу
             # после включения/пробуждения клавиатуры).
-            return KbReading(node, None, True, "уровень ещё не получен")
+            return KbReading(
+                node,
+                None,
+                True,
+                "заряжается" if kb_charging else "уровень ещё не получен",
+                charging=kb_charging,
+            )
 
         return KbReading(node, None, False, "не в сети")
 
@@ -712,17 +734,76 @@ class HistoryStore:
 # Оповещения
 # ---------------------------------------------------------------------------
 
+SETTINGS_PATH = str(paths.SETTINGS_PATH)
+_settings_lock = threading.Lock()
+
+
+def load_settings() -> dict:
+    try:
+        with open(SETTINGS_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_settings(data: dict) -> None:
+    with _settings_lock:
+        try:
+            os.makedirs(os.path.dirname(SETTINGS_PATH), exist_ok=True)
+            tmp = SETTINGS_PATH + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, SETTINGS_PATH)
+        except OSError:
+            pass
+
+
+def get_notify_threshold() -> int:
+    value = load_settings().get("threshold")
+    if isinstance(value, int) and 5 <= value <= 80:
+        return value
+    return Notifier.THRESHOLD
+
+
+def set_notify_threshold(threshold: int) -> int:
+    value = max(5, min(80, int(threshold)))
+    Notifier.THRESHOLD = value
+    Notifier.REARM = min(100, value + 5)
+    settings = load_settings()
+    settings["threshold"] = value
+    save_settings(settings)
+    return value
+
+
 class Notifier:
-    """Одно оповещение за цикл разряда; повторное после заряда выше 20%."""
+    """Одно оповещение за цикл разряда; повторное после заряда выше порога + 5%."""
 
     THRESHOLD = 15
     REARM = 20
 
-    def __init__(self, path: str | None = None):
+    def __init__(self, path: str | None = None, threshold: int | None = None):
         self.path = path or str(paths.NOTIFIER_PATH)
         self._lock = threading.Lock()
         self._state = self._load()
         self._last_saved: dict = {}
+        saved = get_notify_threshold() if threshold is None else max(5, min(80, int(threshold)))
+        self.threshold = saved
+        Notifier.THRESHOLD = saved
+        Notifier.REARM = min(100, saved + 5)
+
+    def set_threshold(self, threshold: int) -> int:
+        with self._lock:
+            value = set_notify_threshold(threshold)
+            self.threshold = value
+            for rec in self._state.values():
+                if not isinstance(rec, dict):
+                    continue
+                last = rec.get("last_level")
+                if isinstance(last, int) and last > value:
+                    rec["notified_low"] = False
+            self._save()
+            return value
 
     def _load(self) -> dict:
         try:
@@ -787,10 +868,12 @@ class Notifier:
             return
 
         with self._lock:
+            threshold = getattr(self, "threshold", self.THRESHOLD)
+            rearm = min(100, threshold + 5)
             rec = self._state.setdefault(key, {})
             changed = False
 
-            if charging or (level is not None and level > self.REARM):
+            if charging or (level is not None and level > rearm):
                 if rec.get("notified_low"):
                     rec["notified_low"] = False
                     changed = True
@@ -798,7 +881,7 @@ class Notifier:
             if (
                 level is not None
                 and online
-                and level <= self.THRESHOLD
+                and level <= threshold
                 and not charging
                 and not rec.get("notified_low")
             ):
@@ -833,10 +916,10 @@ EXTERNAL_OFFLINE_GRACE = 90.0
 class Monitor:
     """Собирает состояния: vendor-драйверы + стандартные источники Linux."""
 
-    EXTERNAL_SCAN_INTERVAL = 2.0
+    EXTERNAL_SCAN_INTERVAL = 1.0
     EXTERNAL_OFFLINE_GRACE = EXTERNAL_OFFLINE_GRACE
-    MOUSE_OFFLINE_GRACE = 4.0
-    KEYBOARD_OFFLINE_GRACE = 30.0
+    MOUSE_OFFLINE_GRACE = 2.0
+    KEYBOARD_OFFLINE_GRACE = 8.0
     EXTERNAL_KEEP = 3600.0  # час показываем устройство, которое пропало
 
     def __init__(self, debug: bool = False, notify: bool = True, history: bool = True):
@@ -948,6 +1031,14 @@ class Monitor:
             for key, state in self._external.items():
                 snap[key] = dict(state)
         return snap
+
+    def set_threshold(self, threshold: int) -> int:
+        if self.notifier is not None:
+            value = self.notifier.set_threshold(threshold)
+        else:
+            value = set_notify_threshold(threshold)
+        self.tick()
+        return value
 
     def tick(self) -> None:
         """Записывает историю и проверяет порог уведомлений."""
